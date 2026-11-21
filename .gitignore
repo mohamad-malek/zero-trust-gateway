@@ -1,0 +1,59 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+secrets/
+private/
+
+# Private keys and certificates
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+
+# Node.js / TypeScript
+node_modules/
+dist/
+build/
+coverage/
+.npm/
+.pnpm-store/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Go
+*.test
+*.out
+
+# Logs and session recordings
+*.log
+*.cast
+
+# Temporary files
+*.tmp
+*.swp
+*~
+.DS_Store
+
+# IDE files
+.idea/
+.vscode/
+
+# VirtualBox and Vagrant
+.vagrant/
+*.vdi
+*.vmdk
+*.vbox
+*.vbox-prev
+
+# Local databases
+*.sqlite
+*.sqlite3
