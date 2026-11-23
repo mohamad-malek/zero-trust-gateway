@@ -1,0 +1,19 @@
+---
+- name: Configure auditing on target servers
+  hosts: targets
+  become: true
+
+  tasks:
+    - name: Install auditd
+      ansible.builtin.apt:
+        name: auditd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable and start auditd
+      ansible.builtin.service:
+        name: auditd
+        state: started
+        enabled: true
+
