@@ -143,6 +143,35 @@ The gateway API, MFA workflow, RBAC, risk engine, dashboard, and other advanced 
 
 Ansible is used to configure the Linux target servers from the Zorin OS Control Node.
 
+### Common System Configuration
+
+A reusable Ansible role has been created at:
+
+`ansible/roles/common/`
+
+The role currently manages:
+
+- Common packages: `curl`, `git`, `vim`
+- Time synchronization using `chrony`
+- System monitoring utilities using `sysstat`
+- Hostname configuration based on the Ansible inventory
+
+The role is executed through:
+
+`ansible/playbooks/common.yml`
+
+**Verified targets:**
+- `web01` — Passed
+- `db01` — Passed
+- `files01` — Passed
+
+The packages, time synchronization service, and hostnames
+were tested successfully on the three target servers.
+
+The role will be extended to the remaining lab machines
+and additional security configuration during Phase 1.
+
+
 ### Inventory
 
 File:
@@ -255,4 +284,4 @@ The full SNA-12 Zero-Trust Gateway remains under active development. Its securit
 
 ## 11. Academic Reference
 
-Based on the SNA-12 project requirements and the *SNA-12 Zero-Trust Gateway — Complete Project Reference*.
+Based on the SNA-12 project requirements and the *SNA-12 Zero-Trust Gateway — Complete Project Reference*.-
