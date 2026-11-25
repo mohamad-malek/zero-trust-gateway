@@ -1,7 +1,7 @@
 
 ---
-- name: Configure common packages on target servers
-  hosts: targets
+- name: Configure common packages on Linux servers
+  hosts: "targets:identity_provider"
   become: true
 
   roles:

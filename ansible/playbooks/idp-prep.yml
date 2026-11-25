@@ -1,0 +1,18 @@
+
+---
+- name: Prepare IDP hostname for FreeIPA
+  hosts: identity_provider
+  become: true
+
+  tasks:
+    - name: Add IDP hostname to hosts file
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^10\.10\.10\.30\s+'
+        line: '10.10.10.30 idp.aegis.test idp'
+        state: present
+        backup: true
+
+    - name: Set IDP fully qualified hostname
+      ansible.builtin.hostname:
+        name: idp.aegis.test

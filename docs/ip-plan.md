@@ -93,18 +93,26 @@ Network configurations were applied using `netplan`, with restrictive permission
 
 The workstation is intended to provide the administrator's browser and CLI environment for the gateway, MFA authentication, and dashboard access.
 
-### 4.3 Identity Provider (`idp`)
 
-- **OS:** Rocky Linux 9.9 Minimal
-- **Internal IP:** `10.10.10.30/24`
-- **Network configuration:** NetworkManager using `nmcli`
-- **Host-only interface:** `enp0s8`
-- **IPv4 method:** Manual
-- **Default route through Host-only:** Disabled
+### Identity Provider Naming Configuration
 
-The identity provider is planned to host FreeIPA/LDAP and supporting database services.
+- Hostname (FQDN): `idp.aegis.test`
+- Internal DNS domain: `aegis.test`
+- Planned Kerberos realm: `AEGIS.TEST`
+- Internal IPv4 address: `10.10.10.30`
 
-**Current status:** Base OS installation and networking are complete. Identity and database services are pending configuration.
+Local hostname resolution is configured through
+`/etc/hosts`:
+
+`10.10.10.30 idp.aegis.test idp`
+
+Verified:
+- `hostname -f` returns `idp.aegis.test`.
+- Local resolution returns `10.10.10.30`.
+- `chronyd` is active and synchronized.
+
+Integrated DNS is not configured yet.
+The VM currently uses VirtualBox NAT DNS for external resolution.
 
 ## 5. Connectivity and Management Tests
 

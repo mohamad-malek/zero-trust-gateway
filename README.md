@@ -106,6 +106,29 @@ These technologies represent the intended project stack. **Not all components ha
 
 ## 6. Current Implementation Progress
 
+The Identity Provider VM runs Rocky Linux 9.9 at
+`10.10.10.30`.
+
+Completed and verified:
+
+- SSH key authentication from the Zorin host.
+- Ansible connectivity and sudo access.
+- FQDN: `idp.aegis.test`.
+- Local hostname resolution to `10.10.10.30`.
+- Common Ansible role execution on Rocky Linux.
+- Chrony time synchronization.
+- RAM increased to 4096 MB for FreeIPA deployment.
+- FreeIPA packages confirmed available in Rocky Linux repositories.
+
+Planned identity configuration:
+
+- DNS domain: `aegis.test`
+- Kerberos realm: `AEGIS.TEST`
+- FreeIPA with integrated DNS
+- Centralized identity and authentication testing
+
+FreeIPA and integrated DNS have not been installed yet.
+
 ### Phase 1/8 — Infrastructure & Foundation
 
 **Status: In Progress**
