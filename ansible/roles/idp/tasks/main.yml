@@ -1,0 +1,19 @@
+
+---
+- name: Install FreeIPA server packages
+  ansible.builtin.dnf:
+    name:
+      - ipa-server
+      - ipa-server-dns
+    state: present
+
+
+- name: Allow DNS access from the lab network
+  ansible.posix.firewalld:
+    zone: public
+    rich_rule: 'rule family="ipv4" source address="10.10.10.0/24" service name="dns" accept'
+    permanent: true
+    immediate: true
+    state: enabled
+
+

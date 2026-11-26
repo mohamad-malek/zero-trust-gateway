@@ -1,0 +1,8 @@
+
+---
+- name: Configure Identity Provider
+  hosts: identity_provider
+  become: true
+
+  roles:
+    - idp
