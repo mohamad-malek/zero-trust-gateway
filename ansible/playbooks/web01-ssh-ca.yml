@@ -1,0 +1,51 @@
+
+---
+- name: Configure SSH CA trust on web01
+  hosts: web01
+  become: true
+
+  tasks:
+    - name: Install SSH CA public key
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/sna12_user_ca.pub"
+        dest: /etc/ssh/trusted_user_ca_keys.pub
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Create SSH authorized principals directory
+      ansible.builtin.file:
+        path: /etc/ssh/auth_principals
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Allow test certificate principal for snaadmin
+      ansible.builtin.copy:
+        dest: /etc/ssh/auth_principals/snaadmin
+        content: "sna12-test\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Configure OpenSSH to trust SNA-12 CA
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-sna12-ca.conf
+        content: |
+          TrustedUserCAKeys /etc/ssh/trusted_user_ca_keys.pub
+          AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload SSH
+
+    - name: Validate OpenSSH configuration
+      ansible.builtin.command: /usr/sbin/sshd -t
+      changed_when: false
+
+  handlers:
+    - name: Reload SSH
+      ansible.builtin.service:
+        name: ssh
+        state: reloaded

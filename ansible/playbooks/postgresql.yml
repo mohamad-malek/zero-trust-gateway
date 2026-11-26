@@ -1,0 +1,8 @@
+
+---
+- name: Configure PostgreSQL on Identity Provider VM
+  hosts: identity_provider
+  become: true
+
+  roles:
+    - postgresql

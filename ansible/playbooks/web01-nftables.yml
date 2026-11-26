@@ -1,0 +1,48 @@
+
+---
+- name: Stage nftables firewall on web01
+  hosts: web01
+  become: true
+
+  tasks:
+    - name: Install and validate nftables configuration
+      ansible.builtin.copy:
+        dest: /etc/nftables.conf
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+        validate: "/usr/sbin/nft -c -f %s"
+        content: |
+          #!/usr/sbin/nft -f
+          flush ruleset
+
+          table inet sna12_filter {
+            chain input {
+              type filter hook input priority 0; policy drop;
+
+              iifname "lo" accept
+              ct state invalid drop
+              ct state established,related accept
+
+              iifname "enp0s3" udp sport 67 udp dport 68 accept
+
+              ip protocol icmp accept
+              meta l4proto ipv6-icmp accept
+
+              iifname "enp0s8" ip saddr { 10.10.10.1, 10.10.10.20 } tcp dport 22 accept
+            }
+
+            chain forward {
+              type filter hook forward priority 0; policy drop;
+            }
+
+            chain output {
+              type filter hook output priority 0; policy accept;
+            }
+          }
+
+    - name: Enable nftables automatically at boot
+      ansible.builtin.systemd_service:
+        name: nftables
+        enabled: true

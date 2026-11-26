@@ -1,0 +1,69 @@
+
+---
+- name: Install PostgreSQL 16 server
+  ansible.builtin.dnf:
+    name: "@postgresql:16/server"
+    state: present
+
+- name: Initialize PostgreSQL database cluster
+  ansible.builtin.command:
+    cmd: postgresql-setup --initdb
+    creates: /var/lib/pgsql/data/PG_VERSION
+
+- name: Start and enable PostgreSQL
+  ansible.builtin.systemd_service:
+    name: postgresql
+    state: started
+    enabled: true
+
+
+
+- name: Enable PostgreSQL TLS
+  ansible.builtin.lineinfile:
+    path: /var/lib/pgsql/data/postgresql.conf
+    regexp: '^\s*#?\s*ssl\s*='
+    line: "ssl = on"
+    backup: true
+  notify: Restart PostgreSQL
+
+- name: Configure PostgreSQL TLS certificate
+  ansible.builtin.lineinfile:
+    path: /var/lib/pgsql/data/postgresql.conf
+    regexp: '^\s*#?\s*ssl_cert_file\s*='
+    line: "ssl_cert_file = '/etc/pki/tls/certs/sna12-postgresql.crt'"
+    backup: true
+  notify: Restart PostgreSQL
+
+- name: Configure PostgreSQL TLS private key
+  ansible.builtin.lineinfile:
+    path: /var/lib/pgsql/data/postgresql.conf
+    regexp: '^\s*#?\s*ssl_key_file\s*='
+    line: "ssl_key_file = '/etc/pki/tls/private/sna12-postgresql.key'"
+    backup: true
+  notify: Restart PostgreSQL
+
+
+- name: Listen on localhost and the lab IP
+  ansible.builtin.lineinfile:
+    path: /var/lib/pgsql/data/postgresql.conf
+    regexp: '^\s*#?\s*listen_addresses\s*='
+    line: "listen_addresses = 'localhost,10.10.10.30'"
+    backup: true
+  notify: Restart PostgreSQL
+
+- name: Allow encrypted Gateway database connections
+  ansible.builtin.lineinfile:
+    path: /var/lib/pgsql/data/pg_hba.conf
+    regexp: '^hostssl\s+sna12_gateway\s+sna12_app\s+'
+    line: "hostssl sna12_gateway sna12_app 10.10.10.20/32 scram-sha-256"
+    insertafter: EOF
+    backup: true
+  notify: Restart PostgreSQL
+
+- name: Allow PostgreSQL only from the Gateway
+  ansible.posix.firewalld:
+    zone: public
+    rich_rule: 'rule family="ipv4" source address="10.10.10.20/32" port port="5432" protocol="tcp" accept'
+    permanent: true
+    immediate: true
+    state: enabled
