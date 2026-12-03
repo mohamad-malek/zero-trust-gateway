@@ -1,0 +1,70 @@
+---
+- name: Check SELinux mode
+  ansible.builtin.command: getenforce
+  register: pg_selinux
+  changed_when: false
+  check_mode: false
+
+- name: Inspect existing certificate tracking
+  ansible.builtin.command: getcert list -i sna12-postgresql
+  register: pg_tls_tracking
+  changed_when: false
+  check_mode: false
+
+- name: Validate TLS lifecycle prerequisites
+  ansible.builtin.assert:
+    that:
+      - pg_selinux.stdout | trim == 'Enforcing'
+      - "'status: MONITORING' in pg_tls_tracking.stdout"
+      - "'CA: IPA' in pg_tls_tracking.stdout"
+      - "'auto-renew: yes' in pg_tls_tracking.stdout"
+      - "'/etc/pki/tls/certs/sna12-postgresql.crt' in pg_tls_tracking.stdout"
+      - "'/etc/pki/tls/private/sna12-postgresql.key' in pg_tls_tracking.stdout"
+      - >-
+        'post-save command:' in
+        (pg_tls_tracking.stdout_lines | map('trim') | list)
+        or
+        'post-save command: /usr/bin/systemctl reload postgresql.service' in
+        (pg_tls_tracking.stdout_lines | map('trim') | list)
+    fail_msg: "Unexpected TLS lifecycle configuration"
+
+- name: Deploy PostgreSQL reload SELinux policy
+  ansible.builtin.copy:
+    src: local_sna12_certmonger_pg_reload.cil
+    dest: /root/local_sna12_certmonger_pg_reload.cil
+    owner: root
+    group: root
+    mode: '0600'
+  register: pg_reload_policy
+
+- name: Inspect installed SELinux modules
+  ansible.builtin.command: semodule -lfull
+  register: pg_selinux_modules
+  changed_when: false
+  check_mode: false
+
+- name: Install PostgreSQL reload SELinux module
+  ansible.builtin.command:
+    argv:
+      - semodule
+      - -i
+      - /root/local_sna12_certmonger_pg_reload.cil
+  when:
+    - not ansible_check_mode
+    - >-
+      pg_reload_policy.changed or
+      'local_sna12_certmonger_pg_reload'
+      not in pg_selinux_modules.stdout.split()
+
+- name: Configure automatic PostgreSQL certificate reload
+  ansible.builtin.command:
+    argv:
+      - getcert
+      - start-tracking
+      - -i
+      - sna12-postgresql
+      - -C
+      - /usr/bin/systemctl reload postgresql.service
+  when:
+    - not ansible_check_mode
+    - "'post-save command: /usr/bin/systemctl reload postgresql.service' not in pg_tls_tracking.stdout"

@@ -1,0 +1,14 @@
+---
+ansible_ssh_private_key_file: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh/sna12_ansible_ed25519"
+
+ansible_ssh_common_args: >-
+  -o ProxyCommand="ssh -i {{ lookup('ansible.builtin.env', 'HOME') }}/.ssh/id_ed25519_sna12 -o IdentitiesOnly=yes -o PasswordAuthentication=no -W %h:%p mohamad@10.10.10.20"
+  -o CertificateFile={{ lookup('ansible.builtin.env', 'HOME') }}/.ssh/sna12_ansible_ed25519-cert.pub
+  -o IdentitiesOnly=yes
+  -o PasswordAuthentication=no
+  -o KbdInteractiveAuthentication=no
+
+ansible_ssh_args: >-
+  -o ControlMaster=no
+  -o ControlPath=none
+  -o ControlPersist=no

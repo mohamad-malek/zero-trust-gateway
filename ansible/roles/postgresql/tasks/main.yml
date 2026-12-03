@@ -1,9 +1,22 @@
-
 ---
+- name: Check installed PostgreSQL version
+  ansible.builtin.command: rpm -q --qf '%{VERSION}' postgresql-server
+  register: pg_server_rpm
+  changed_when: false
+  check_mode: false
+  failed_when: pg_server_rpm.rc not in [0, 1]
+
+- name: Validate PostgreSQL major version
+  ansible.builtin.assert:
+    that:
+      - pg_server_rpm.rc == 1 or pg_server_rpm.stdout.startswith('16.')
+    fail_msg: "Unexpected PostgreSQL version"
+
 - name: Install PostgreSQL 16 server
   ansible.builtin.dnf:
     name: "@postgresql:16/server"
     state: present
+  when: pg_server_rpm.rc == 1
 
 - name: Initialize PostgreSQL database cluster
   ansible.builtin.command:
@@ -17,6 +30,8 @@
     enabled: true
 
 
+- name: Manage PostgreSQL TLS lifecycle
+  ansible.builtin.import_tasks: tls-lifecycle.yml
 
 - name: Enable PostgreSQL TLS
   ansible.builtin.lineinfile:

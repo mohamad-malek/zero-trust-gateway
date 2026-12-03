@@ -1,0 +1,87 @@
+---
+- name: Enforce certificate-only SSH authentication
+  hosts: targets
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+
+  vars:
+    ssh_policy_file: /etc/ssh/sshd_config.d/00-sna12-cert-only.conf
+
+    ssh_required_settings:
+      - pubkeyauthentication yes
+      - passwordauthentication no
+      - kbdinteractiveauthentication no
+      - authorizedkeysfile none
+      - authorizedkeyscommand none
+      - authenticationmethods publickey
+      - trustedusercakeys /etc/ssh/trusted_user_ca_keys.pub
+      - authorizedprincipalsfile /etc/ssh/auth_principals/%u
+
+  tasks:
+    - name: Validate existing SSH configuration
+      ansible.builtin.command: /usr/sbin/sshd -t
+      changed_when: false
+      check_mode: false
+
+    - name: Inspect current effective SSH configuration
+      ansible.builtin.command: >-
+        /usr/sbin/sshd -T
+        -C user=snaadmin,host=gateway.aegis.test,addr=10.10.10.20,laddr={{ ansible_host }},lport=22
+      register: ssh_before
+      changed_when: false
+      check_mode: false
+
+    - name: Verify existing CA trust
+      ansible.builtin.assert:
+        that:
+          - "'trustedusercakeys /etc/ssh/trusted_user_ca_keys.pub' in ssh_before.stdout_lines"
+          - "'authorizedprincipalsfile /etc/ssh/auth_principals/%u' in ssh_before.stdout_lines"
+          - "'authorizedkeyscommand none' in ssh_before.stdout_lines"
+        fail_msg: "SSH CA prerequisites are not satisfied"
+
+    - name: Manage certificate-only SSH policy
+      ansible.builtin.copy:
+        dest: "{{ ssh_policy_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+        content: |
+          PubkeyAuthentication yes
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          AuthorizedKeysFile none
+          AuthenticationMethods publickey
+      register: ssh_policy
+      notify: Reload SSH
+
+    - name: Validate complete SSH configuration
+      ansible.builtin.command: /usr/sbin/sshd -t
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode or not ssh_policy.changed
+
+    - name: Inspect effective certificate-only policy
+      ansible.builtin.command: >-
+        /usr/sbin/sshd -T
+        -C user=snaadmin,host=gateway.aegis.test,addr=10.10.10.20,laddr={{ ansible_host }},lport=22
+      register: ssh_effective
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode or not ssh_policy.changed
+
+    - name: Verify required security settings
+      ansible.builtin.assert:
+        that:
+          - item in ssh_effective.stdout_lines
+        fail_msg: "Missing required SSH setting: {{ item }}"
+      loop: "{{ ssh_required_settings }}"
+      when: not ansible_check_mode or not ssh_policy.changed
+
+  handlers:
+    - name: Reload SSH
+      ansible.builtin.service:
+        name: ssh
+        state: reloaded

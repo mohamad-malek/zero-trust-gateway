@@ -30,7 +30,7 @@
               ip protocol icmp accept
               meta l4proto ipv6-icmp accept
 
-              iifname "enp0s8" ip saddr { 10.10.10.1, 10.10.10.20 } tcp dport 22 accept
+              iifname "enp0s8" ip saddr 10.10.10.20 tcp dport 22 accept
             }
 
             chain forward {

@@ -1,0 +1,1 @@
+(allow certmonger_t postgresql_unit_file_t (service (reload)))
