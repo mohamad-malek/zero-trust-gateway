@@ -1,72 +1,39 @@
 # SNA-12 — Lab Network and IP Addressing Plan
 
-## 1. Overview
+**Baseline:** 3 December 2026, infrastructure commit `57f930c`. The current lab has working network and target access restrictions. Application-level authorization is not implemented yet.
 
-The SNA-12 Zero-Trust Administrative Access Gateway project uses Oracle VirtualBox on a Zorin OS host to build a controlled administrative access lab.
+## Network layout
 
-The lab consists of six virtual machines connected through a dedicated Host-only network. The Zorin OS host also acts as the Ansible Control Node for infrastructure provisioning.
+| Component | Value |
+|---|---|
+| Hypervisor | VirtualBox on Zorin OS |
+| Host-only interface | vboxnet1 |
+| Lab network | 10.10.10.0/24 |
+| Host/controller IP | 10.10.10.1 |
+| Netmask | 255.255.255.0 |
+| Host-only DHCP | Disabled |
+| VM addressing | Static IPv4 |
+| Adapter 1 | NAT (outbound package access) |
+| Adapter 2 | Host-only (lab traffic) |
 
-The final architecture will require administrative SSH access to target servers to be controlled through the gateway, using centralized identity, authorization, short-lived SSH certificates, and network access restrictions.
+Leave the training network `vboxnet0` untouched. NAT and host-only networking are not substitutes for guest access controls. Do not create duplicate same-IP VMs while the current lab is running.
 
-**Current status:** All six virtual machines are installed and have working internal network connectivity. Initial Ansible automation has been implemented on the three target servers. The final Zero-Trust access restrictions are not yet enforced.
+## Addressing
 
-## 2. Network Configuration
+| Host | IPv4 | OS | Role / verified baseline |
+|---|---|---|---|
+| admin-ws | 10.10.10.10 | Ubuntu Desktop 24.04 | Workstation; network tested |
+| gateway | 10.10.10.20 | Ubuntu Server 24.04 | SSH CA and management transit; future backend |
+| idp | 10.10.10.30 | Rocky Linux 9.9 | FreeIPA, DNS, Kerberos and PostgreSQL |
+| web01 | 10.10.10.101 | Ubuntu Server 24.04 | Certificate-only SSH and firewall verified |
+| db01 | 10.10.10.102 | Ubuntu Server 24.04 | Certificate-only SSH and firewall verified |
+| files01 | 10.10.10.103 | Ubuntu Server 24.04 | Certificate-only SSH and firewall verified |
 
-| Network | Type | Purpose |
-|---|---|---|
-| NAT | VirtualBox NAT | Temporary Internet access for updates and package installation |
-| `vboxnet1` | VirtualBox Host-only | Internal communication between the Zorin host and lab virtual machines |
-| `10.10.10.0/24` | IPv4 subnet | Internal lab addressing |
+The VirtualBox display name `gatway` is a historical spelling difference; do not rename it or change addressing during development without an agreed reason. `db01` is a target; the gateway application database is on IDP.
 
-### Host-only Network Settings
+## Interfaces and naming
 
-- **Network interface:** `vboxnet1`
-- **Zorin host IP:** `10.10.10.1`
-- **Subnet mask:** `255.255.255.0`
-- **CIDR prefix:** `/24`
-- **DHCP:** Disabled
-- **VM addressing:** Static
-
-### Virtual Machine Adapters
-
-Each virtual machine uses two VirtualBox network adapters:
-
-1. **Adapter 1 — NAT:** Provides access to external package repositories and system updates.
-2. **Adapter 2 — Host-only (`vboxnet1`):** Provides communication over the internal `10.10.10.0/24` network.
-
-On the Ubuntu Server VMs, the Host-only interface is `enp0s8`, configured through Netplan.
-
-The NAT adapter is retained for laboratory setup and is not considered a Zero-Trust security boundary.
-
-## 3. IP Addressing Plan
-
-| Hostname | Internal IP | Operating System | Role | Current Status |
-|---|---|---|---|---|
-| `admin-ws` | `10.10.10.10` | Ubuntu Desktop 24.04 | Administrator workstation | Installed, network tested |
-| `gateway` | `10.10.10.20` | Ubuntu Server 24.04 | Zero-Trust administrative access gateway | Installed, network tested |
-| `idp` | `10.10.10.30` | Rocky Linux 9.9 | Identity provider and supporting database services | Installed, network tested |
-| `web01` | `10.10.10.101` | Ubuntu Server 24.04 | Web target server | Installed, SSH and Ansible tested |
-| `db01` | `10.10.10.102` | Ubuntu Server 24.04 | Database target server | Installed, SSH and Ansible tested |
-| `files01` | `10.10.10.103` | Ubuntu Server 24.04 | File target server | Installed, SSH and Ansible tested |
-
-**Note:** The operating systems and base networking are installed. The application and security services associated with each VM's final role are not all configured yet.
-
-## 4. Network Interface Configuration
-
-### 4.1 Ubuntu Server VMs
-
-The following machines use Netplan to configure their static Host-only IPv4 addresses:
-
-- `gateway`
-- `web01`
-- `db01`
-- `files01`
-
-Netplan configuration file:
-
-`/etc/netplan/60-sna12-hostonly.yaml`
-
-Example configuration for `web01`:
+On the server VMs, the observed NAT interface is `enp0s3` and the lab interface is `enp0s8`. Ubuntu Server uses `/etc/netplan/60-sna12-hostonly.yaml`; example for web01:
 
 ```yaml
 network:
@@ -78,146 +45,63 @@ network:
         - 10.10.10.101/24
 ```
 
-The same configuration pattern is used for the other Ubuntu Server VMs with their respective static IP addresses.
+Other Ubuntu Server nodes use their assigned addresses. The Ubuntu Desktop workstation uses NetworkManager (manual IPv4, no host-only default route). Rocky Linux uses NetworkManager. A second default route on the lab interface is not required. The original workstation host-only DNS was unset; do not assume all clients are configured to use IPA DNS without checking.
 
-Network configurations were applied using `netplan`, with restrictive permissions on the configuration file.
+| Identity setting | Value |
+|---|---|
+| FQDN | idp.aegis.test |
+| Domain | aegis.test |
+| Kerberos realm | AEGIS.TEST |
+| Internal DNS server | 10.10.10.30 |
+| Reverse zone | 10.10.10.in-addr.arpa |
+| Selected FreeIPA DNS forwarder | 1.1.1.1 |
 
-### 4.2 Administrator Workstation (`admin-ws`)
+FreeIPA integrated DNS and Kerberos were installed and tested. The forwarder was changed from the proposed NAT DNS `10.0.2.3` after DNSSEC testing. The IDP hosts entry is `10.10.10.30 idp.aegis.test idp`.
 
-- **OS:** Ubuntu Desktop 24.04
-- **Internal IP:** `10.10.10.10/24`
-- **Network configuration:** NetworkManager GUI
-- **IPv4 method:** Manual
-- **Default gateway on Host-only interface:** Not configured
-- **DNS on Host-only interface:** Not configured
+## Access paths and port policy
 
-The workstation is intended to provide the administrator's browser and CLI environment for the gateway, MFA authentication, and dashboard access.
+### Current verified configuration (baseline `57f930c`)
 
-
-### Identity Provider Naming Configuration
-
-- Hostname (FQDN): `idp.aegis.test`
-- Internal DNS domain: `aegis.test`
-- Planned Kerberos realm: `AEGIS.TEST`
-- Internal IPv4 address: `10.10.10.30`
-
-Local hostname resolution is configured through
-`/etc/hosts`:
-
-`10.10.10.30 idp.aegis.test idp`
-
-Verified:
-- `hostname -f` returns `idp.aegis.test`.
-- Local resolution returns `10.10.10.30`.
-- `chronyd` is active and synchronized.
-
-Integrated DNS is not configured yet.
-The VM currently uses VirtualBox NAT DNS for external resolution.
-
-## 5. Connectivity and Management Tests
-
-### 5.1 Internal Network Connectivity
-
-Internal connectivity was tested using ICMP `ping`.
-
-Verified milestones include:
-
-- Connectivity between `gateway` and the Zorin host.
-- Connectivity between `gateway` and `web01`.
-- Connectivity between `gateway` and `db01`.
-- Connectivity between `gateway` and `files01`.
-- Connectivity between `gateway` and `admin-ws`.
-- Connectivity between `gateway` and `idp`.
-
-The six virtual machines are reachable over the configured Host-only network.
-
-### 5.2 SSH Connectivity
-
-SSH connectivity from the Zorin host was established with the target servers:
-
-- `web01`
-- `db01`
-- `files01`
-
-A dedicated Ed25519 SSH key pair was generated on Zorin for initial infrastructure management.
-
-The public key was authorized on the target servers for the `snaadmin` account, while the private key remains on Zorin.
-
-**Important:** This SSH key is a bootstrap management credential for Ansible. It is not the project's final SSH Certificate Authority or short-lived certificate-based access mechanism.
-
-### 5.3 Ansible Connectivity and Automation
-
-Ansible is installed on the Zorin host and is used as the infrastructure automation tool.
-
-The inventory currently defines the three target servers:
-
-- `web01` — `10.10.10.101`
-- `db01` — `10.10.10.102`
-- `files01` — `10.10.10.103`
-
-Ansible connectivity tests completed successfully with `pong` responses from all three targets.
-
-The first implemented Playbook is:
-
-`ansible/playbooks/targets-audit.yml`
-
-It installs the `auditd` package and ensures that the audit service is started and enabled.
-
-### 5.4 Auditing Verification
-
-| Server | Ansible Playbook | Service Status | Boot Status |
+| Source | Destination | Protocol / port | Verified state |
 |---|---|---|---|
-| `web01` | Successful | `active` | `enabled` |
-| `db01` | Successful | `active` | `enabled` |
-| `files01` | Successful | `active` | `enabled` |
+| Zorin | Gateway | TCP/22 | Management key access |
+| Zorin | IDP | TCP/22 | Separate management path |
+| Gateway | web01, db01, files01 | TCP/22 | Allowed by target nftables; certificate authentication required |
+| Zorin directly | Targets | TCP/22 | Denied; representative packet trace on web01 |
+| Other non-Gateway lab sources | Targets | TCP/22 | Denied by displayed target rule for new connections; not an exhaustive source-by-source test |
+| Gateway | IDP | TCP/5432 | PostgreSQL TLS + SCRAM; gateway-only remote HBA and firewall rule |
+| Lab subnet | IDP | DNS TCP/UDP 53 | Allowed by firewalld DNS rich rule; DNS verified |
 
-The Playbook was executed successfully on all three target servers.
+This is a summary of relevant verified paths, not an exhaustive firewall/service inventory. The IDP firewalld public zone also displayed existing ssh, cockpit and dhcpv6-client services; review exposure for final delivery. Target nftables input/forward default drop and output accept; loopback, established/related, DHCP and ICMP exceptions are present. Target SSH binds on IPv4 and IPv6; listener availability is not equivalent to access permission. No Gateway host firewall policy has been configured or verified by the repository automation.
 
-Idempotency was also tested on `files01`: a second execution completed without additional configuration changes (`changed=0`).
+### Planned final port requirements (original reference, section 4.2)
 
-**Limitations:** These checks confirm installation and service operation only. Custom audit rules, centralized log collection, and end-to-end audit verification remain pending.
+These are final requirements from the original project reference. Only the rows marked as verified exist in the current lab. The others are planned and are not configured or tested.
 
-## 6. Security Design and Current Limitations
+| Destination | Port | Allowed source | Current state |
+|---|---|---|---|
+| Gateway | TCP/22 (SSH) | Administrator network only | Planned policy. Gateway SSH is reachable from Zorin for management; no Gateway firewall restriction is configured or verified |
+| Gateway | TCP/443 (API + dashboard) | Administrator network only | Planned; no application or rule exists |
+| IDP | TCP/389, TCP/636 (LDAP) | Gateway only | Planned; FreeIPA is installed, but a Gateway-only LDAP rule is not configured or verified |
+| IDP | TCP/5432 (PostgreSQL) | Gateway only | Verified (firewalld rich rule and HBA) |
+| IDP | TCP/UDP 53 (DNS) | Lab network | Verified (firewalld rich rule for `10.10.10.0/24`) |
+| web01, db01, files01 | TCP/22 | Gateway only (`10.10.10.20`) | Verified (nftables; certificate-only SSH) |
+| All lab nodes | TCP/2222 (emergency break-glass) | admin-ws only, locked by the break-glass account | Planned; not configured. Current target nftables would drop it |
 
-The Host-only network separates the laboratory communication segment from the surrounding physical network, but it does not independently enforce Zero-Trust.
+Points to review before applying the final policy:
 
-The intended security design includes:
+- The exact "administrator network" source range is not defined yet. admin-ws is `10.10.10.10`; the Zorin controller (`10.10.10.1`) also uses Gateway SSH for management.
+- The final IDP list does not include SSH or cockpit, but the current IDP management path uses SSH from Zorin. A safe management and recovery path must be agreed before IDP access is restricted.
+- Kerberos ports are not listed in reference section 4.2; review them if the Gateway application needs Kerberos.
+- Firewall changes need a tested rollback plan. Do not apply them during documentation work.
 
-- Centralized identity and authentication.
-- Multi-factor authentication (MFA).
-- Role-based access control (RBAC).
-- Short-lived SSH certificates signed by a trusted SSH Certificate Authority.
-- Firewall rules restricting SSH access to target servers.
-- Session recording and command auditing.
-- Centralized security logging and access decisions.
+## Evidence and operations
 
-### Current Security State
+- Historical ICMP tests covered Gateway connectivity to host, workstation, IDP and targets.
+- Direct Zorin-to-target management was only a bootstrap arrangement. Current Ansible target path uses Gateway, explicit certificate and dedicated client key; IDP retains direct SSH management.
+- Target SSH positive certificate and negative raw-key/password-method tests passed after reboot on all three nodes.
+- Step 70: web01 `ss` confirmed TCP/22 listeners. `tcpdump` on `enp0s8` showed five direct SYNs from `.1` without SYN-ACK (timeout), then a Gateway `.20` SYN and reverse SYN-ACK (successful TCP probe). This is representative reachability evidence, not a full SSH login or all-target capture.
+- Gateway PostgreSQL `sslmode=verify-full` test succeeded with FreeIPA CA and TLS 1.3; application DB client address `.20`.
+- `auditd` active/enabled on all three targets; full session recording and centralized audit remain pending.
 
-At the current stage:
-
-- Direct SSH access from Zorin to the target servers is available for initial Ansible provisioning.
-- The dedicated Ansible management key is separate from the planned SSH CA.
-- Gateway-controlled certificate-based administrative access is not yet implemented.
-- Target firewall rules restricting administrative SSH access are not yet enforced.
-- The final approach for secure Ansible maintenance after firewall restrictions must be configured and tested.
-- NAT connectivity remains available for laboratory provisioning and must be reviewed as part of the network access policy.
-
-**Security objective:** After the gateway and access controls are configured, ordinary administrative SSH access to targets must follow the approved gateway path rather than relying on direct workstation-to-target connectivity.
-
-## 7. Remaining Phase 1 Tasks
-
-The remaining infrastructure foundation work includes:
-
-1. Implement Ansible roles for common system configuration.
-2. Configure the identity provider services, including FreeIPA/LDAP and PostgreSQL as required by the project.
-3. Configure and test the SSH Certificate Authority.
-4. Configure target SSH trust using the appropriate CA public key.
-5. Apply and validate `nftables` access restrictions.
-6. Test approved, denied, and emergency administrative access paths.
-7. Complete the required provisioning, CI, and infrastructure documentation.
-
-Security enforcement will be considered complete only after the relevant positive and negative access tests pass.
-
-## 8. Project Reference
-
-SNA-12 Zero-Trust Administrative Access Gateway — Complete Project Reference, Section 4: Infrastructure and IP Addressing Plan.
+Use [Phase 1 status](phase1-status.md) for limitations and [architecture decisions](architecture-decisions.md) for rationale. The original project reference remains authoritative for final service requirements.
