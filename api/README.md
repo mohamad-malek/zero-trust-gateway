@@ -2,7 +2,7 @@
 
 The REST API of the Zero-Trust Gateway. It is a NestJS **modular monolith**: one deployable application, split into feature modules. Each feature module (authentication, access requests, certificates and so on) will live in its own folder under `src/`.
 
-Currently implemented: the application foundation and a liveness endpoint. Database, LDAP, authentication, authorization and SSH certificate features are not implemented yet.
+Currently implemented: the application foundation, a liveness endpoint and the database foundation (Prisma schema, migration, seed and a database module that no feature uses yet). LDAP, authentication, authorization and SSH certificate features are not implemented yet.
 
 ## Runtime versions
 
@@ -144,6 +144,95 @@ This is a **liveness** check: it only shows that the process is running and serv
     - absence of submitted values from the server log;
     - the `npm start` command with a temporary `.env` file in a temporary working directory. Any existing local `.env` file is never read or changed.
 
+## Database
+
+PostgreSQL 16 through Prisma 7.10.1 (`prisma-client` generator, `@prisma/adapter-pg` over `pg`). All tables live in the `gateway` schema.
+
+**Roles.**
+
+- **Migration role** (`sna12_migrator`) owns the schema and its objects. Only the Prisma CLI uses it. The local test database has its own migration role (`sna12_test_migrator`).
+- **Runtime role** (`sna12_app`) is the only role the API uses. It has table-specific rights only:
+  - no DDL, TRUNCATE, database `CREATE`/`TEMP` or sequence rights;
+  - `DELETE` only on `user_roles` and `role_permissions`;
+  - only `SELECT` and `INSERT` on `audit_log`.
+
+**Transport.** Both paths require TLS, trust only the configured CA file and verify the host name:
+
+- the runtime `pg` connection uses TLS 1.3, and its `ca` option replaces Node's default roots;
+- the Prisma CLI uses `sslmode=require`, `sslcert` and `sslaccept=strict`.
+
+**CLI trust pin.** The Prisma schema engine (`tokio-postgres` with `native-tls` on the system OpenSSL) adds `sslcert` to OpenSSL's default trust store. A certificate from any system root would therefore also be accepted; this was verified with the pinned engine. `prisma.config.ts` therefore points `SSL_CERT_FILE` at the approved CA, and `SSL_CERT_DIR` at a new private (mode 0700) empty directory that is removed when the CLI exits. `SSL_CERT_DIR` is a colon-separated list, so it is never derived from the CA path, and the CLI refuses to start if the temporary directory path contains `:`. This applies only to the CLI process and its engine; system trust is not changed. Tests cover the bypass with a fake server whose `localhost` certificate comes from an alternate root.
+
+There is no setting to disable TLS.
+
+**Schema.** Nine tables: `users`, `roles`, `user_roles`, `servers`, `role_permissions`, `access_requests`, `certificates`, `sessions` and `audit_log`. The migration (`prisma/migrations/`) adds reviewed SQL that Prisma cannot express:
+
+- CHECK constraints: formats, ranges, a 60-minute maximum session, decision lifecycle, no self-decision, certificate and revocation consistency;
+- the composite foreign key that keeps a session's certificate on the same request;
+- the audit chain;
+- the runtime grants.
+
+The `users` table already holds fields for the authentication feature:
+
+- persistent login-failure and temporary lockout state (finite timestamps only);
+- a single-use MFA activation credential, stored as a SHA-256 hash only, valid for at most 15 minutes, with finite timestamps. It must name the issuing user. A credential without an issuer is reserved for operator bootstrap: only the table owner (the migration role, never the runtime role) may write one, and the database records one `mfa.activation.bootstrap_issued` audit event in the same transaction. The authorization check runs in a BEFORE trigger; the event is written by an AFTER row trigger, so a row skipped by `ON CONFLICT DO NOTHING` or rejected by a constraint records no event.
+
+Migrations are forward-only: `20261205190000_initial_schema`, then `20261205230000_audit_hash_v2_and_mfa_limits`, then `20261205233000_mfa_bootstrap_audit_after_trigger`. Applied migrations are never edited.
+
+**Audit log.** Append-only and hash-chained:
+
+- A `BEFORE INSERT` trigger takes a transaction lock. It then assigns the id, timestamp, `prev_hash`, `hash_version` and `hash` (SHA-256 over a canonical JSON encoding), so values supplied by the application are replaced.
+- **Hash version 2** encodes the timestamp as signed microseconds since the Unix epoch, so every instant has exactly one encoding. Version 1 printed the year without its era (AD and BC matched) and printed both infinities the same way. Timestamps must be finite.
+- Entries written before the version-2 migration keep their stored hashes (`hash_version` 1) and are still verified. A version-1 entry is accepted only before the first version-2 entry and only with an AD timestamp.
+- Appends require `READ COMMITTED`.
+- Triggers reject `UPDATE`, `DELETE` and `TRUNCATE`, even for the table owner.
+- `gateway.audit_log_verify()` recomputes the chain.
+- Limits: the runtime role can append false events; the owner can disable triggers or drop the table; deleting the newest entries is detectable only against an externally stored chain head.
+
+**Seed** (`npm run db:seed`, runtime role). It creates:
+
+- the roles `junior`, `operator`, `dba`, `senior` and `auditor`;
+- the lab targets `web01`, `db01` and `files01`;
+- the approved SSH grants: junior web01 15 min; operator web01/files01 30 min; dba db01 30 min; senior all 60 min; auditor none. File transfer and sudo flags are false.
+
+It creates no users. Existing rows are never changed, and a role's grants are created only in the run that creates the role, so a re-run never restores a revoked or deleted grant. Every created row is audited.
+
+### Local development database
+
+`scripts/dev-db.sh` (repository root, run on the host) creates an isolated PostgreSQL 16 container:
+
+- the image is pinned by digest and published on `127.0.0.1:55432` only;
+- TLS 1.3 and SCRAM-SHA-256 are required; non-TLS and remote superuser logins are rejected;
+- a throwaway CA signs a `localhost`-only certificate, and its private key is deleted after signing.
+
+It writes `dev.env` and `test.env` (mode 0600) to `~/.local/share/zt-gateway-dev/`. This database is separate from the lab database on the IDP VM.
+
+- **`zt_dev`** uses `sna12_migrator`.
+- **`zt_test`** uses its own `sna12_test_migrator`, with separate credentials. `pg_hba.conf` and database privileges keep each migration role out of the other database.
+- **Fixture marker.** `zt_test` contains `zt_fixture.identity`, owned by the superuser. The test migration role can read it but not change it. It names the database, the role and a random fixture id that is also in `test.env`.
+- **Upgrading an older container.** A container created before this split is upgraded in place with `scripts/dev-db.sh isolate-test`. This is idempotent and drops nothing:
+  - it first stops if `sna12_migrator` owns a database, tablespace or other shared object, because `REASSIGN OWNED` would transfer those too;
+  - it reassigns the `zt_test` objects to the test role;
+  - it adds the marker, installs the new `pg_hba.conf` and reloads the server configuration;
+  - it adds two admin-owned probe copies of the marker, on which the test role has a column-level `INSERT` or `UPDATE` privilege; tests use them to prove the reset refuses such a marker;
+  - it rewrites `test.env`.
+
+```bash
+scripts/dev-db.sh up                     # host terminal, repository root
+cd api
+export ZT_ENV_FILE=~/.local/share/zt-gateway-dev/dev.env
+npm run db:migrate:deploy                # migration role
+npm run build && npm run db:seed         # runtime role
+ZT_ENV_FILE=~/.local/share/zt-gateway-dev/test.env npm run test:db   # resets zt_test
+```
+
+- **Safety guard.** `npm run test:db` checks two things before it empties the `zt_test` schema:
+  - **Settings:** `test.env` must name `localhost`, `zt_test`, the test migration role and a fixture id.
+  - **Server:** the server must report the same database and role, with no `SET ROLE` and no superuser, and the marker must match them. It must also be admin-owned and read-only for that role, with no table-level or column-level write privilege. This check runs on the same connection and in the same transaction as the `DROP` statements.
+- **Default settings file.** Without `ZT_ENV_FILE`, the tests read `test.env` from `$XDG_DATA_HOME/zt-gateway-dev/`, or `~/.local/share/zt-gateway-dev/` when `XDG_DATA_HOME` is unset. Sandboxed editors (for example the VS Code Flatpak) set their own `XDG_DATA_HOME`, so set `ZT_ENV_FILE` there.
+- **Jest flag.** The script starts Jest with `--experimental-vm-modules`. Prisma Client loads its WASM query compiler with a dynamic `import()`, which Jest's sandbox only allows with this flag. The built application does not need it.
+- **CI.** CI only validates the schema and generates the client. It does not run the database tests.
+
 ## Dependency audit policy
 
 - **Production dependencies:** **any** advisory fails CI (`npm audit --omit=dev --audit-level=low`).
@@ -154,10 +243,18 @@ This is a **liveness** check: it only shows that the process is running and serv
   - npm's suggested "fix" is a downgrade.
   - The affected code only runs during tests, with the project's own fixed file patterns, and is not part of the production build.
   - Re-check when Jest is updated.
+- **`effect` override:** `prisma@7.10.1` pins `effect@3.20.0` through `@prisma/config`. The advisory is GHSA-7589-6fvf-x4pw, a ReDoS in `Schema.TemplateLiteral` affecting versions up to 3.22.0, fixed in 3.22.1.
+  - Severity: GitHub rates it High. The CVSS v4.0 score is 8.7, with an availability impact only. There is no CVSS v3 score, which `npm audit` shows as 0. Checked 2026-12-05.
+  - npm counts it as a production dependency because `@prisma/client` declares `prisma` as an optional peer.
+  - Without the override, both CI audit gates fail. `package.json` `overrides` sets `effect` to 3.22.6 (same major version); the audit gates are unchanged.
+  - Prisma validate, generate, `migrate deploy`, `migrate status` and `migrate diff` were run with it against the local PostgreSQL 16 database.
+  - Remove the override when Prisma ships a fixed pin.
 
 ## Limitations
 
 - Liveness only; no database or LDAP status yet.
+- The database module is not imported by the application yet; authentication will be its first user. No migration has been applied to the lab database on the IDP VM. That needs the migration role, ownership changes and grants there, which are a separate approved operation.
+- The Prisma CLI downloads its schema engine on first use (`ignore-scripts` skips the install script). It checks a SHA-256 checksum fetched over HTTPS from the same Prisma host; that is an integrity check, not an independent signature.
 - Configuration comes from environment variables only; a configuration file (`gateway.yaml`) is planned.
 - Logging uses the sanitising console logger. Structured JSON logging, and a redaction policy that allows safe diagnostic detail, are planned. Until then, error details (including those of unexpected 500 errors) are not logged.
 - Unknown routes return NestJS's default 404 body, which repeats the requested path and query string (`Cannot GET /path?query`) back to the caller.

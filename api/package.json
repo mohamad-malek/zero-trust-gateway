@@ -9,7 +9,7 @@
     "npm": ">=11.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "npm run prisma:generate && tsc -p tsconfig.build.json",
     "build:watch": "tsc -p tsconfig.build.json --watch --preserveWatchOutput",
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "start": "node --enable-source-maps --env-file-if-exists=.env dist/main.js",
@@ -21,12 +21,21 @@
     "format:check": "prettier --check .",
     "test": "jest",
     "test:cov": "jest --coverage",
-    "test:e2e": "npm run clean && npm run build && jest --config test/jest-e2e.json --runInBand"
+    "test:e2e": "npm run clean && npm run build && jest --config test/jest-e2e.json --runInBand",
+    "test:db": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db.json --runInBand",
+    "prisma:validate": "CHECKPOINT_DISABLE=1 prisma validate",
+    "prisma:generate": "CHECKPOINT_DISABLE=1 prisma generate",
+    "db:migrate:deploy": "CHECKPOINT_DISABLE=1 prisma migrate deploy",
+    "db:migrate:status": "CHECKPOINT_DISABLE=1 prisma migrate status",
+    "db:seed": "node --enable-source-maps dist/database/seed-cli.js"
   },
   "dependencies": {
     "@nestjs/common": "11.2.12",
     "@nestjs/core": "11.2.12",
     "@nestjs/platform-express": "11.2.12",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "pg": "8.23.1",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2"
   },
@@ -41,11 +50,16 @@
     "transform": {
       "^.+\\.ts$": "ts-jest"
     },
+    "moduleNameMapper": {
+      "^(\\.{1,2}/.*)\\.js$": "$1"
+    },
     "testEnvironment": "node",
     "collectCoverageFrom": [
       "**/*.ts",
       "!main.ts",
-      "!**/*.spec.ts"
+      "!**/*.spec.ts",
+      "!generated/**",
+      "!database/seed-cli.ts"
     ],
     "coverageDirectory": "../coverage"
   },
@@ -55,15 +69,20 @@
     "@types/express": "5.0.6",
     "@types/jest": "30.0.0",
     "@types/node": "24.12.4",
+    "@types/pg": "8.23.1",
     "@types/supertest": "7.2.1",
     "eslint": "10.16.0",
     "eslint-config-prettier": "10.1.9",
     "globals": "17.15.0",
     "jest": "30.5.2",
     "prettier": "3.10.2",
+    "prisma": "7.10.1",
     "supertest": "7.3.2",
     "ts-jest": "29.4.15",
     "typescript": "5.9.3",
     "typescript-eslint": "8.74.0"
+  },
+  "overrides": {
+    "effect": "3.22.6"
   }
 }

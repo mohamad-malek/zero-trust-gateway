@@ -189,6 +189,47 @@ configuration was performed manually.
 
 **Status:** Used on the development host (NVM) and in the API CI workflow. Gateway host deployment is pending.
 
+## ADR-014: Database foundation (Prisma, roles, audit chain)
+
+**Decision:**
+
+- **Prisma and placement.** Use Prisma 7.10.1 with the `pg` driver adapter. All tables go in a `gateway` schema.
+- **Role split.**
+  - A migration role (`sna12_migrator`) owns the schema. It is not a superuser and has no database CREATE right.
+  - The runtime role (`sna12_app`) receives only table-specific rights through the reviewed migration.
+- **TLS.** Required with CA and host-name verification on both the runtime and CLI paths.
+- **Tables and rules.** Nine tables in the first migration: the remaining approved entities follow in later migrations. Rules Prisma cannot express are reviewed SQL in the migration: CHECK constraints, the composite session/certificate key, the audit hash chain and the grants.
+- **Session duration.** The maximum is 60 minutes.
+- **Certificates.** More than one certificate per request is allowed for now. Uniqueness is per CA fingerprint plus serial.
+- **Forward-only migrations.** Applied migrations are never edited. The independent security review fixes are in the second and third migrations.
+- **Audit hash version 2.** The timestamp is encoded as signed epoch microseconds, so the encoding is unambiguous, and timestamps must be finite. Existing version-1 entries keep their hashes and remain verifiable. Version 1 is accepted only before the first version-2 entry and only for AD timestamps.
+- **MFA and lockout state.**
+  - Timestamps must be finite.
+  - An activation credential lives at most 15 minutes and must name its issuer.
+  - An issuer-less credential is an operator bootstrap that only the table owner can write, and it is audited automatically by an AFTER row trigger (one event per written row).
+- **CLI trust pin.** The Prisma engine adds `sslcert` to OpenSSL's default store. For its own process only, the CLI sets `SSL_CERT_FILE` to the approved CA and `SSL_CERT_DIR` to a private empty directory without `:` in its path.
+- **Test isolation.**
+  - `zt_test` has its own migration role, with no access to `zt_dev`.
+  - An admin-owned fixture marker is checked on the same connection and in the same transaction as the test reset's DDL. The reset refuses a marker the role can write, including through column-level privileges.
+
+**Reason:** Separates schema changes from application access, keeps integrity rules in the database where every writer must follow them, and gives tamper-evident audit records.
+
+**Trade-off:**
+
+- Grants and the schema name are fixed in SQL.
+- Audit appends are serialised by a lock.
+- The runtime role can still append false audit events, and the owner can bypass triggers. Detecting removal of the newest entries needs an external anchor.
+- The lab database needs a separate, approved migration-role and ownership change before this migration is applied there.
+
+**Status:**
+
+- **First verification:** the initial migration was verified against the isolated local PostgreSQL 16.16 container (`scripts/dev-db.sh`) on 2026-12-05, with 112/112 real-database tests passing. The migration and seed ran on `zt_dev`.
+- **Security review remediation:** implemented and verified on 2026-12-05.
+  - After the `isolate-test` fixture upgrade (with the shared-ownership preflight and the column-privilege probe markers), 161/161 real-database tests passed on `zt_test`, twice.
+  - The second and third migrations were applied to `zt_dev`. All 15 existing audit entries kept identical `id`, `prev_hash`, `hash` and `ts` values (now `hash_version` 1), and the chain verifies.
+  - The checksums of the earlier migrations are unchanged. `migrate diff` shows no drift. A seed re-run created nothing.
+- **Scope:** not applied to the IDP database; not run in CI.
+
 ## Open design decisions for Phase 2
 
 The existing architecture is unchanged. Review the original schema and requirements before deciding Prisma migration ownership, application CA signing interface/key custody, LDAP transport and identity mapping, MFA enrollment and secret storage, certificate revocation, gateway session enforcement, and the final CLI technology (the reference specifies Go + Cobra as primary, with Node + Commander as an allowed alternative). These are pending design decisions, not implemented features.

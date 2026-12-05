@@ -1,0 +1,275 @@
+// Zero-Trust Gateway: application database schema (PostgreSQL 16).
+//
+// This file models tables, keys, relations and indexes. Rules that Prisma
+// cannot express are added as reviewed SQL in the migration
+// (prisma/migrations/*_initial_schema/migration.sql):
+//   - CHECK constraints (formats, ranges, lifecycle consistency)
+//   - the append-only, hash-chained audit_log triggers and verify function
+//   - least-privilege grants for the runtime role
+//
+// All objects live in the "gateway" schema, which is owned by the migration
+// role. The connection URL (prisma.config.ts) and the runtime adapter
+// (src/database) both select that schema.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserStatus {
+  ACTIVE
+  LOCKED
+
+  @@map("user_status")
+}
+
+enum ServerEnvironment {
+  DEVELOPMENT
+  STAGING
+  PRODUCTION
+  LAB
+
+  @@map("server_environment")
+}
+
+enum AccessDecision {
+  PENDING
+  APPROVED
+  DENIED
+
+  @@map("access_decision")
+}
+
+enum DecisionMethod {
+  RBAC
+  RISK_ENGINE
+  MANUAL_APPROVAL
+
+  @@map("decision_method")
+}
+
+enum SessionStatus {
+  LIVE
+  ENDED
+  KILLED
+
+  @@map("session_status")
+}
+
+/// Application account linked to one FreeIPA identity (ldap_id).
+/// FreeIPA is the identity source of truth; no passwords are stored here.
+model User {
+  id              String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ldapId          String     @unique @map("ldap_id")
+  username        String
+  fullName        String?    @map("full_name")
+  email           String?
+  status          UserStatus @default(LOCKED)
+  mfaEnabled      Boolean    @default(false) @map("mfa_enabled")
+  /// AES-256-GCM envelope of the TOTP secret; never plaintext.
+  mfaSecretEnc    Bytes?     @map("mfa_secret_enc")
+  /// Last accepted TOTP time step (replay prevention).
+  mfaLastUsedStep BigInt?    @map("mfa_last_used_step")
+
+  /// Persistent login-failure state (fixed 15-minute window, see migration).
+  failedLoginCount       Int       @default(0) @map("failed_login_count")
+  failedLoginWindowStart DateTime? @map("failed_login_window_start") @db.Timestamptz(6)
+  /// Temporary lockout end; distinct from the administrative LOCKED status.
+  lockedUntil            DateTime? @map("locked_until") @db.Timestamptz(6)
+
+  /// Admin-issued, single-use, expiring MFA activation credential.
+  /// Only a SHA-256 hash is stored; consuming it clears all four columns.
+  mfaActivationHash      Bytes?    @map("mfa_activation_hash")
+  mfaActivationIssuedAt  DateTime? @map("mfa_activation_issued_at") @db.Timestamptz(6)
+  mfaActivationExpiresAt DateTime? @map("mfa_activation_expires_at") @db.Timestamptz(6)
+  mfaActivationIssuedBy  String?   @map("mfa_activation_issued_by") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  mfaActivationIssuer   User?           @relation("MfaActivationIssuer", fields: [mfaActivationIssuedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  issuedMfaActivations  User[]          @relation("MfaActivationIssuer")
+  roles                 UserRole[]
+  accessRequests        AccessRequest[] @relation("RequestUser")
+  decidedAccessRequests AccessRequest[] @relation("RequestDecider")
+  auditEvents           AuditLog[]
+
+  @@index([username])
+  @@index([mfaActivationIssuedBy])
+  @@map("users")
+}
+
+model Role {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String   @unique
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  users       UserRole[]
+  permissions RolePermission[]
+
+  @@map("roles")
+}
+
+model UserRole {
+  userId     String   @map("user_id") @db.Uuid
+  roleId     String   @map("role_id") @db.Uuid
+  assignedAt DateTime @default(now()) @map("assigned_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([userId, roleId])
+  @@index([roleId])
+  @@map("user_roles")
+}
+
+/// Trusted target inventory. Disabled servers deny new access.
+model Server {
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  hostname    String            @unique
+  ip          String            @db.Inet
+  description String?
+  environment ServerEnvironment
+  sensitivity Int               @db.SmallInt
+  sshPort     Int               @default(22) @map("ssh_port")
+  enabled     Boolean           @default(false)
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  permissions    RolePermission[]
+  accessRequests AccessRequest[]
+
+  @@unique([ip, sshPort])
+  @@map("servers")
+}
+
+/// Additive RBAC grant of one role on one server. A missing row or a false
+/// flag is the absence of a grant.
+model RolePermission {
+  roleId            String   @map("role_id") @db.Uuid
+  serverId          String   @map("server_id") @db.Uuid
+  canSsh            Boolean  @default(false) @map("can_ssh")
+  canTransferFiles  Boolean  @default(false) @map("can_transfer_files")
+  canRequestSudo    Boolean  @default(false) @map("can_request_sudo")
+  maxSessionMinutes Int      @map("max_session_minutes")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  server Server @relation(fields: [serverId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([roleId, serverId])
+  @@index([serverId])
+  @@map("role_permissions")
+}
+
+model AccessRequest {
+  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String          @map("user_id") @db.Uuid
+  serverId          String          @map("server_id") @db.Uuid
+  reason            String
+  sourceIp          String          @map("source_ip") @db.Inet
+  requestedAt       DateTime        @default(now()) @map("requested_at") @db.Timestamptz(6)
+  decidedAt         DateTime?       @map("decided_at") @db.Timestamptz(6)
+  decision          AccessDecision  @default(PENDING)
+  decisionReason    String?         @map("decision_reason")
+  decidedById       String?         @map("decided_by") @db.Uuid
+  decisionMethod    DecisionMethod? @map("decision_method")
+  /// Phase 2 decisions are RBAC-only: risk fields stay NULL (never a fake 0).
+  riskScore         Int?            @map("risk_score") @db.SmallInt
+  factorScores      Json?           @map("factor_scores") @db.JsonB
+  /// Session duration snapshot taken when the request is approved.
+  maxSessionMinutes Int?            @map("max_session_minutes")
+
+  user         User          @relation("RequestUser", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  server       Server        @relation(fields: [serverId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  decidedBy    User?         @relation("RequestDecider", fields: [decidedById], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  certificates Certificate[]
+  sessions     Session[]
+
+  @@index([userId, requestedAt])
+  @@index([serverId])
+  @@index([decidedById])
+  @@map("access_requests")
+}
+
+/// Issued SSH user certificate (public data only; no private keys).
+/// More than one certificate per request is allowed for now; the serial is
+/// unique per signing CA.
+model Certificate {
+  id                   String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  requestId            String    @map("request_id") @db.Uuid
+  caFingerprint        String    @map("ca_fingerprint")
+  serial               BigInt
+  keyId                String    @map("key_id")
+  publicKeyFingerprint String    @map("public_key_fingerprint")
+  principals           String[]
+  validFrom            DateTime  @map("valid_from") @db.Timestamptz(6)
+  validUntil           DateTime  @map("valid_until") @db.Timestamptz(6)
+  revoked              Boolean   @default(false)
+  revokedAt            DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revocationReason     String?   @map("revocation_reason")
+
+  request  AccessRequest @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  sessions Session[]
+
+  @@unique([caFingerprint, serial])
+  @@unique([id, requestId])
+  @@index([requestId])
+  @@map("certificates")
+}
+
+/// A gateway session. User and server come from the access request; the
+/// composite foreign key keeps the certificate on the same request.
+model Session {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  requestId       String        @map("request_id") @db.Uuid
+  certificateId   String        @map("certificate_id") @db.Uuid
+  startedAt       DateTime      @default(now()) @map("started_at") @db.Timestamptz(6)
+  expiresAt       DateTime      @map("expires_at") @db.Timestamptz(6)
+  endedAt         DateTime?     @map("ended_at") @db.Timestamptz(6)
+  status          SessionStatus @default(LIVE)
+  endReason       String?       @map("end_reason")
+  recordingPath   String?       @map("recording_path")
+  recordingSha256 String?       @map("recording_sha256")
+  bytesIn         BigInt        @default(0) @map("bytes_in")
+  bytesOut        BigInt        @default(0) @map("bytes_out")
+
+  request     AccessRequest @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  certificate Certificate   @relation(fields: [certificateId, requestId], references: [id, requestId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([requestId])
+  @@index([certificateId, requestId])
+  @@index([status])
+  @@map("sessions")
+}
+
+/// Append-only, hash-chained audit trail. A BEFORE INSERT trigger assigns
+/// id, ts, prev_hash, hash and hash_version; values supplied by the
+/// application are replaced. The defaults below are placeholders that fail
+/// the CHECK constraints if the trigger is ever bypassed. hash_version 1
+/// marks entries written before the version-2 hash encoding.
+model AuditLog {
+  id          BigInt   @id @default(0)
+  ts          DateTime @default(now()) @db.Timestamptz(6)
+  actorId     String?  @map("actor_id") @db.Uuid
+  action      String
+  target      String?
+  details     Json     @default("{}") @db.JsonB
+  prevHash    String   @default("") @map("prev_hash")
+  hash        String   @unique @default("")
+  hashVersion Int      @default(2) @map("hash_version") @db.SmallInt
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([ts])
+  @@index([actorId])
+  @@map("audit_log")
+}
