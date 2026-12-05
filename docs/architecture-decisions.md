@@ -175,6 +175,20 @@ configuration was performed manually.
 
 **Status:** Commit `57f930c`, green CI #3. Vagrant executable absent at Step 67; only historical Ruby syntax check is documented. See [Phase 1 status](phase1-status.md).
 
+## ADR-013: Node.js 24 LTS runtime for the API
+
+**Decision:** Run the NestJS API (and later Node.js components) on Node.js **24.23.0**, an LTS release line, instead of the Node.js 22 named in the original technology plan. The exact version is pinned in `api/.nvmrc`, `package.json` `engines` requires `>=24.23.0 <25`, and CI uses the same version. This is a runtime version decision only; the architecture and the rest of the stack (NestJS, TypeScript, Prisma, PostgreSQL) are unchanged.
+
+**Reason:** Node.js 22 reaches end of life on 2027-04-30, which leaves little supported time after initial delivery. Node.js 24 is supported until 2028-04-30. Node.js 24.23.0 was installed through NVM and checksum-verified on the development host, and NestJS 11 and all selected tools support it.
+
+**Release status (official Node.js schedule, checked 2026-12-05):** Node.js 22 — maintenance LTS since 2025-10-21, end of life 2027-04-30. Node.js 24 — maintenance LTS since 2026-10-20, end of life 2028-04-30. Node.js 26 — active LTS since 2026-10-28, end of life 2029-04-30.
+
+**Alternatives:** Node.js 22, as originally planned: shortest remaining support. Node.js 26: newest active LTS with the longest support, but it was not the version prepared and verified for this project. It can be reviewed as a later upgrade.
+
+**Trade-off:** Node.js 24 is already in its maintenance phase, so it receives security and critical fixes but no new features. The change from the originally planned version must be explained in the project documentation. The Gateway host runtime is not installed yet; the same version must be used there.
+
+**Status:** Used on the development host (NVM) and in the API CI workflow. Gateway host deployment is pending.
+
 ## Open design decisions for Phase 2
 
 The existing architecture is unchanged. Review the original schema and requirements before deciding Prisma migration ownership, application CA signing interface/key custody, LDAP transport and identity mapping, MFA enrollment and secret storage, certificate revocation, gateway session enforcement, and the final CLI technology (the reference specifies Go + Cobra as primary, with Node + Commander as an allowed alternative). These are pending design decisions, not implemented features.

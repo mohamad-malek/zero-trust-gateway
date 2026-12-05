@@ -1,0 +1,83 @@
+name: API CI
+
+# Runs only when the API or this workflow changes.
+on:
+  push:
+    paths:
+      - "api/**"
+      - ".github/workflows/api-ci.yml"
+  pull_request:
+    paths:
+      - "api/**"
+      - ".github/workflows/api-ci.yml"
+  workflow_dispatch:
+
+# Read-only token: no deployment, no repository writes, no secrets used.
+permissions:
+  contents: read
+
+concurrency:
+  group: api-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: Build and test API
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: api
+
+    steps:
+      # Actions are pinned to full commit SHAs (verified against the release tags).
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js from api/.nvmrc
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: api/.nvmrc
+          cache: npm
+          cache-dependency-path: api/package-lock.json
+
+      - name: Verify runtime versions
+        run: |
+          set -eu
+          node --version
+          npm --version
+          test "$(node --version)" = "v$(cat .nvmrc)"
+
+      - name: Install dependencies (clean, from lockfile)
+        run: npm ci
+
+      # Dependency audit failure policy:
+      #  - Production dependencies: fail on ANY advisory (low or higher).
+      #  - All dependencies (including dev/test tooling): fail on high or critical.
+      #    Moderate dev-only advisories are reported in the log but do not fail
+      #    the build; they are reviewed manually (see api/README.md).
+      - name: Audit production dependencies (blocking, any severity)
+        run: npm audit --omit=dev --audit-level=low
+
+      - name: Audit all dependencies (blocking on high/critical)
+        run: npm audit --audit-level=high
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Lint (no automatic fixes)
+        run: npm run lint
+
+      - name: Check formatting (no changes written)
+        run: npm run format:check
+
+      - name: Production build
+        run: npm run build
+
+      - name: Unit tests
+        run: npm test
+
+      - name: E2E tests (rebuilds and runs the compiled app on 127.0.0.1)
+        run: npm run test:e2e

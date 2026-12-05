@@ -1,4 +1,82 @@
-# Step 75B handoff — shared project context and documentation update
+# Development handoff log
+
+Newest entry first. Earlier entries are kept unchanged for context.
+
+## Step 77 review corrections — NestJS API foundation
+
+**Date:** 5 December 2026
+**Prepared by:** Claude Code (implementation agent)
+**Baseline:** `ae7d326` on `main`. The owner verified on the Zorin host that local HEAD, `origin/main` and remote main are equal.
+**Branch:** local `feature/phase2-api-foundation`, left unchanged as requested. The owner verifies, and may rename, the branch on the host before committing.
+**Status:** first implementation reviewed (provisionally accepted). Review corrections are applied and tested locally. **Not staged, committed or pushed.** Step 77 is complete only after review approval, commit, push and green CI.
+
+No credentials, private keys, passphrases or personal contact details are included.
+
+### Corrections applied
+
+1. **Safe HTTP body errors.**
+   - **Problem found:** sentinel tests showed that the default NestJS body-parser handling echoed submitted content (`Unexpected token 'S', "SENTINEL…" is not valid JSON`) and charset values, and logged 413/415 errors at ERROR level.
+   - **Fix:** body parsers are now registered explicitly (`json` and `urlencoded`, the same as the NestJS defaults), followed directly by `handleBodyParserError`. It recognises only allowlisted body-parser error types and returns a fixed message with the correct status (400, 413 or 415). All other errors go on to NestJS's generic 500.
+2. **Safe startup logging.**
+   - `describeStartupError()` returns only fixed text: allowlisted configuration messages, allowlisted system codes (`EADDRINUSE`, `EACCES`, `EADDRNOTAVAIL`) or a generic fallback. Lookups use own-property checks, so codes like `constructor` or `__proto__` cannot match, and hostile getters or proxies cannot make it throw.
+   - `ConfigValidationError` now carries a `setting` key that maps to fixed messages.
+   - `SafeConsoleLogger` is installed with `Logger.overrideLogger` before startup and passed to `NestFactory`. It replaces every error- and fatal-level message (including NestJS's own `NestApplication` and `ExceptionHandler` logs) with "Internal error (details withheld)". Only application-built text passed to `safeError()` is printed as given.
+3. **Configuration and dependency review.**
+   - `exactOptionalPropertyTypes` and `noPropertyAccessFromIndexSignature` were added to the TypeScript config.
+   - New E2E tests run the documented `npm start` command in a temporary directory with a temporary `.env` file.
+   - `ignore-scripts` was checked: the only dependency with an install script is `@parcel/watcher` (dev, through jest-haste-map), and its script only builds from source when explicitly requested. Its prebuilt binding loads.
+   - The audit was re-investigated: there is no supported fix (details in `api/README.md`).
+4. **Naming.**
+   - Product name: Zero-Trust Gateway.
+   - The package is `zero-trust-gateway-api`, and the workflow display name is `API CI`.
+   - New product-facing files no longer contain academic identifiers, phase or step numbers.
+   - The previous handoff content and dropped checkpoint sentences were restored.
+
+### Verification (actual, VS Code Flatpak sandbox, Node.js v24.23.0 / npm 11.21.3)
+
+Final clean run, after deleting `node_modules/`, `dist/` and `coverage/`:
+
+| Command | Exit | Result |
+|---|---|---|
+| `npm ci` | 0 | 504 packages |
+| `npm audit --omit=dev --audit-level=low` | 0 | 0 vulnerabilities |
+| `npm audit --audit-level=high` | 0 | 18 moderate, 0 high, 0 critical |
+| `npm run typecheck` | 0 | — |
+| `npm run lint` | 0 | — |
+| `npm run format:check` | 0 | — |
+| `npm run build` | 0 | 10 JS files |
+| `npm test` | 0 | 5 suites, 81 passed, 0 skipped |
+| `npm run test:e2e` | 0 | 2 suites, 44 passed, 0 skipped |
+
+An earlier clean run in the same session failed only `format:check`: one Markdown table in `api/README.md` wasn't aligned. It was formatted and the whole sequence was repeated.
+
+### Host listener verification (pending)
+
+Run from `~/projects/zt-gateway/api` on Zorin, after `nvm use` (Node.js 24.23.0), `npm ci` and `npm run build`. Save the script below as a file outside the repository (for example `~/verify-listener.sh`) and run `bash ~/verify-listener.sh`. Set `VERIFY_PORT` to use a port other than 3000.
+
+The script:
+
+- refuses to start if the port is already in use;
+- starts exactly one API process with the `npm start` flags;
+- waits for the `Listening on` line, or fails if the process exits;
+- checks with `ss` that there is exactly one listener, on `127.0.0.1:<port>`, owned by that PID;
+- checks the health response, and refusal on the host's LAN IPv4;
+- stops that PID with SIGTERM and confirms the port is released;
+- removes its temporary log on any exit.
+
+It was tested in the sandbox using its `/proc` fallback; the `ss` branch runs only on the host. The script text is in the Step 77 review-correction report.
+
+### Remaining concerns
+
+1. **404 echo:** unknown routes return the NestJS default 404 body, which echoes the path and query string (`Cannot GET /x?token=…`). This is outside this correction's scope; a generic 404 body is recommended.
+2. **Withheld log details:** error details, including those of unexpected 500s, are withheld from logs until structured logging with a redaction policy is designed.
+3. **Reference requirements still pending:** `/health` dependency status, the `gateway.yaml` configuration file, pino logging, input validation and the nginx TLS proxy.
+4. **Dev audit findings:** 18 moderate findings remain (Jest → glob/minimatch); no compatible fix exists.
+5. **Not verified yet:** GitHub Actions, and the host `ss` check.
+
+## Previous entry — Step 75B (preserved unchanged from commit ae7d326, headings shifted one level)
+
+## Step 75B handoff — shared project context and documentation update
 
 **Date:** 4 December 2026
 **Prepared by:** Claude Code (implementation agent)
@@ -7,7 +85,7 @@
 
 No credentials, private keys, passphrases or personal contact details are included in this report.
 
-## 1. Scope of this step
+### 1. Scope of this step
 
 - Merge the documentation and agent instruction files from the setup archive into the repository.
 - Keep existing user changes.
@@ -17,7 +95,7 @@ No credentials, private keys, passphrases or personal contact details are includ
 
 The following were **not** done: no application code or infrastructure changes, no VM connections, no SSH, firewall or database changes, no package installation, and no commit or push.
 
-## 2. Project understanding
+### 2. Project understanding
 
 SNA-12 is a Zero-Trust Administrative Access Gateway. Administrators should not have direct, permanent SSH access to Linux servers. Instead, they log in to a central Gateway with their identity and MFA. The Gateway then checks their role and the risk of the request, and issues a short-lived SSH certificate. All sessions should be recorded and audited.
 
@@ -67,7 +145,7 @@ SNA-12 is a Zero-Trust Administrative Access Gateway. Administrators should not 
 - Codex reviews sensitive code independently.
 - The project owner approves decisions, commits and pushes.
 
-## 3. Files staged for review
+### 3. Files staged for review
 
 | File | Change |
 |---|---|
@@ -89,7 +167,7 @@ SNA-12 is a Zero-Trust Administrative Access Gateway. Administrators should not 
 
 All 9 files passed a SHA-256 check against the archive. The folder did not exist before, so no files were overwritten.
 
-## 4. Backup location
+### 4. Backup location
 
 `~/sna12-backups/step75b-docs-20261204-115617/` contains:
 
@@ -97,7 +175,7 @@ All 9 files passed a SHA-256 check against the archive. The folder did not exist
 - `uncommitted-changes.diff`, the earlier local ADR edit;
 - `HEAD-commit.txt`.
 
-## 5. Corrections after review (second pass)
+### 5. Corrections after review (second pass)
 
 1. **Accidental character:** the standalone Arabic character in `docs/architecture-decisions.md` and the extra blank line it left were removed. Before the CLI note was added, the file was byte-identical to the archive version.
 2. **Port requirements:** `docs/ip-plan.md` now has two separate tables:
@@ -119,7 +197,7 @@ All 9 files passed a SHA-256 check against the archive. The folder did not exist
    A repository check found none of these files in Git.
 5. **Checkpoint and handoff:** both were updated to show the actual Step 75B state.
 
-## 6. Verification results (actual, this session)
+### 6. Verification results (actual, this session)
 
 **Archive safety:**
 
@@ -168,7 +246,7 @@ All 9 files passed a SHA-256 check against the archive. The folder did not exist
 - English tables, code, schema, API, port and plan sections are readable. Some Arabic prose came out scrambled.
 - All 40 pages were reviewed.
 
-## 7. Remaining concerns
+### 7. Remaining concerns
 
 1. **Administrator network:** the exact source range for the "administrator network" in the final port policy is not defined.
 2. **IDP management access:** the final IDP port list does not include SSH. A safe management and recovery path must be agreed before IDP access is restricted.
@@ -182,7 +260,7 @@ All 9 files passed a SHA-256 check against the archive. The folder did not exist
    - at least five failure scenarios.
 7. **Deadline:** the private checkpoint records a discussed deadline of 10 December 2026. Phase 2 has not started.
 
-## 8. Current project status
+### 8. Current project status
 
 - **Phase 1:** the operational lab baseline is verified (commit `57f930c`). The following are not complete:
   - fresh provisioning;
@@ -193,7 +271,7 @@ All 9 files passed a SHA-256 check against the archive. The folder did not exist
 - **Phase 2:** not started. No application code exists in the repository.
 - **This step:** eight documentation files are staged. They are not committed.
 
-## 9. Proposed next actions (need approval)
+### 9. Proposed next actions (need approval)
 
 1. The owner reviews the staged diff (`git diff --cached`), then commits and pushes. Then check CI for the new commit.
 2. Review the original architecture and DB schema with the owner before the first Phase 2 task. Include:

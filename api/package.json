@@ -1,0 +1,69 @@
+{
+  "name": "zero-trust-gateway-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-Trust Gateway REST API (NestJS modular monolith)",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=24.23.0 <25",
+    "npm": ">=11.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "build:watch": "tsc -p tsconfig.build.json --watch --preserveWatchOutput",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "start": "node --enable-source-maps --env-file-if-exists=.env dist/main.js",
+    "start:dev": "node --enable-source-maps --env-file-if-exists=.env --watch-path=dist dist/main.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint --max-warnings=0 .",
+    "lint:fix": "eslint --fix .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "jest",
+    "test:cov": "jest --coverage",
+    "test:e2e": "npm run clean && npm run build && jest --config test/jest-e2e.json --runInBand"
+  },
+  "dependencies": {
+    "@nestjs/common": "11.2.12",
+    "@nestjs/core": "11.2.12",
+    "@nestjs/platform-express": "11.2.12",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2"
+  },
+  "jest": {
+    "rootDir": "src",
+    "moduleFileExtensions": [
+      "js",
+      "json",
+      "ts"
+    ],
+    "testRegex": ".*\\.spec\\.ts$",
+    "transform": {
+      "^.+\\.ts$": "ts-jest"
+    },
+    "testEnvironment": "node",
+    "collectCoverageFrom": [
+      "**/*.ts",
+      "!main.ts",
+      "!**/*.spec.ts"
+    ],
+    "coverageDirectory": "../coverage"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@nestjs/testing": "11.2.12",
+    "@types/express": "5.0.6",
+    "@types/jest": "30.0.0",
+    "@types/node": "24.12.4",
+    "@types/supertest": "7.2.1",
+    "eslint": "10.16.0",
+    "eslint-config-prettier": "10.1.9",
+    "globals": "17.15.0",
+    "jest": "30.5.2",
+    "prettier": "3.10.2",
+    "supertest": "7.3.2",
+    "ts-jest": "29.4.15",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0"
+  }
+}
