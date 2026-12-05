@@ -2,6 +2,7 @@
   "rootDir": "../..",
   "moduleFileExtensions": ["js", "json", "ts"],
   "testRegex": "test/db/.*\\.db-spec\\.ts$",
+  "testPathIgnorePatterns": ["/node_modules/", "<rootDir>/test/db/auth/"],
   "transform": {
     "^.+\\.ts$": "ts-jest"
   },

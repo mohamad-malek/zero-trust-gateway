@@ -1,6 +1,6 @@
 # Project checkpoint — repository handoff
 
-**Date:** 2026-12-05. **Last verified infrastructure commit:** `57f930c` (main, pushed; CI #3 successful according to the user's screenshot). **Current main:** `4cd1d65` (merge of PR #1, `feature/api-foundation`; local `main` and `origin/main` equal in the local clone on 2026-12-05). **Current work:** Gate A database foundation on branch `feature/database-authentication`, verified and independently approved, **staged for review; commit, push, CI and merge pending**. Phase 1 operational baseline ready; Phase 2 in progress.
+**Date:** 2026-12-06. **Last verified infrastructure commit:** `57f930c`. **Current main:** `e451047` (merge of PR #2, Gate A database foundation). **Current work:** Gate B authentication on branch `feature/authentication`. It is implemented and under independent review. It is **not committed, and Gate B is not closed**. Phase 2 is in progress.
 
 **Gate A (database foundation) — verified, approved, NOT committed:**
 
@@ -8,6 +8,37 @@
 - **Independent review:** Codex security review raised four blockers (reset guard, CLI TLS trust, audit timestamp encoding, MFA schema) and, on re-review, three narrower ones (column-level marker privileges, CLI trust directory, bootstrap audit trigger). All were fixed and Codex issued **COMMIT APPROVED**.
 - **Evidence (local, 2026-12-05, Node.js 24.23.0):** real-database suite 161/161 passed on `zt_test` (two consecutive runs, 0 skipped); unit 107/107; E2E 44/44; type check, ESLint, Prettier, `prisma validate` and build passed; production `npm audit` 0 findings; high-level audit gate passed (18 moderate dev-only findings). Migrations 2 and 3 were applied to `zt_dev`: the 15 existing audit entries stayed byte-identical and the chain verifies; earlier migration checksums unchanged; `migrate diff` reports no drift; seed re-run created nothing.
 - **Not done:** commit, push, GitHub CI run and merge. Not applied to the lab IDP database (needs an approved migration-role and ownership plan). Database tests do not run in CI. Deferred to later milestones: certificate issuance constraints, provisioning permissions, external audit anchoring, CI database tests, and separate runtime-role passwords for `zt_dev` and `zt_test`.
+
+**Gate B (authentication) — implemented, under review, NOT committed, NOT closed:**
+
+- **Scope:**
+  - LDAPS password check against FreeIPA, through a service-account search, a user bind and a two-request search bound;
+  - TOTP MFA enrollment with single-use activation codes issued by a `senior`;
+  - login with 30-minute access tokens, and `GET /api/v1/me`;
+  - a per-account PostgreSQL advisory attempt lock. All result writes are fenced on the lock session; if the lock is lost, the attempt is aborted and any bind in progress is cancelled;
+  - confirmed-failure counting with a 5-failure / 15-minute lockout;
+  - a durable **audit outbox** (fourth forward-only migration `20261206120000_audit_outbox`). The counter increment and the outbox event are written in one fenced transaction. A bounded `SECURITY DEFINER` delivery then appends exactly one chained audit entry;
+  - an operator recovery command, `npm run audit:outbox`;
+  - a corrected COMMIT classifier: rollback only when proven, and 08007/40003 treated as unknown, never retried.
+  - Details: ADR-015 and `api/README.md`.
+- **Review history:**
+  - Security review findings H1, M1–M3 and L1–L2 were remediated.
+  - The independent Codex review accepted lock-ownership fencing, the COMMIT classifier, the outbox architecture, exactly-once delivery and the schema-owner definer (Recommendation A, an accepted least-privilege limitation).
+  - Two final corrections are implemented: migration 4 is one explicit transaction (atomic publication, with no `PUBLIC EXECUTE` window), and operator `inspect` checks backend termination before it reads evidence.
+  - The final targeted re-review is pending.
+- **Evidence (local, 2026-12-06, Node.js 24.23.0, guarded `zt_test`):**
+  - Tests: unit 333/333; E2E 96/96 (previous run; no app code it covers changed since); real-database 166/166 in 7 suites (including migration-4 atomic publication); real-database authentication 121/121 in 9 suites, run sequentially.
+  - Static checks and build: type check, ESLint, Prettier, `prisma validate` and `prisma generate`, and build all passed; `migrate diff` reports no drift.
+  - Audits: production `npm audit` 0 findings; the high-level gate passed (18 moderate dev-only findings).
+  - CLI smoke test on `zt_test`: the runtime role is refused; the operator `status`/`deliver` commands work.
+  - Mutation checks: unfenced result writes, and the delivery function without its row lock or without its delivered check, each make tests fail.
+  - Migrations: the three original migration checksums are unchanged and still match `zt_dev`.
+  - `zt_dev`, read-only check: the 15 historical audit entries are byte-identical to the Gate A baseline and the chain verifies. The fourth migration is **not applied** to `zt_dev`.
+- **Not done / prerequisites:**
+  - focused independent review;
+  - commit, push, CI and merge;
+  - applying the fourth migration to `zt_dev`, and later to the lab IDP database (needs an approved migration plan);
+  - live FreeIPA verification: certificate chain, service-account read rights, the paged results control and size limits, the DN format, and how FreeIPA's own lockout interacts with this API's counter;
 
 **Step 75B (documentation only, committed as `ae7d326`):** The shared documentation set was applied with a backup outside the repository (`~/sna12-backups/step75b-docs-20261204-115617/`), then corrected after owner and ChatGPT review: the accidental character in the ADR file was removed, planned final ports from reference section 4.2 were added to the IP plan, the CLI technology was documented, and the remaining reference automation requirements were listed in [phase status](phase1-status.md). No infrastructure, VM, SSH, firewall or database change was made. Private reference material is kept outside Git at `~/sna12-project-reference/`.
 
@@ -35,9 +66,10 @@
 
 ## Next actions
 
-1. Owner approves the staged Gate A change set, then commits and pushes `feature/database-authentication`. Confirm that the API CI and Phase 1 CI runs succeed, then open and merge the pull request.
-2. Plan the lab IDP database change for Gate A (migration role, schema ownership, applying the three migrations) with an operation and recovery plan before any lab change.
-3. Gate B (authentication: LDAP/TOTP/JWT) starts only after Gate A is merged and the user approves its plan.
-4. Phase 2 proposed task order (unchanged): Prisma schema/migrations/seed (Gate A, staged), LDAP/TOTP/JWT authentication, RBAC, access requests, SSH certificate management, simple gw-shell, CLI and end-to-end tests. Use one bounded task at a time, user review, real test evidence and checkpoint updates. Do not implement risk engine or recording prematurely.
+1. Focused independent Codex review of the Gate B outbox pass (migration, permission model, COMMIT classifier, recovery workflow).
+2. After approval: the owner commits and pushes `feature/authentication`, checks the API CI and Phase 1 CI runs, then opens and merges the pull request.
+3. Plan and approve applying migration 4 to `zt_dev`, then the lab IDP database change (migration role, schema ownership, all four migrations) with an operation and recovery plan.
+4. Live FreeIPA verification of the authentication prerequisites listed above.
+5. Phase 2 proposed task order (unchanged): RBAC, access requests, SSH certificate management, simple gw-shell, CLI and end-to-end tests. Work on one bounded task at a time, with user review, real test evidence and checkpoint updates. Do not implement the risk engine or recording prematurely.
 
 The private cumulative `SNA-12-CHECKPOINT.md`, Technical Study Report, original reference and full implementation conversation contain more detail. This repository handoff is intentionally concise; do not publish private transcripts or secrets. Historical entries in the cumulative checkpoint are not current instructions. Update this file after verified milestones.

@@ -6,8 +6,8 @@ import { DATABASE_CONFIG, PrismaService } from './prisma.service';
  * Database access for feature modules. Configuration is validated when the
  * module is created; invalid settings stop startup.
  *
- * Not imported by AppModule yet: the first feature that needs the database
- * (authentication) will import it.
+ * Imported by the authentication module (the first feature that needs it),
+ * which also uses the validated configuration for its attempt-lock pool.
  */
 @Module({
   providers: [
@@ -17,6 +17,6 @@ import { DATABASE_CONFIG, PrismaService } from './prisma.service';
     },
     PrismaService,
   ],
-  exports: [PrismaService],
+  exports: [PrismaService, DATABASE_CONFIG],
 })
 export class DatabaseModule {}

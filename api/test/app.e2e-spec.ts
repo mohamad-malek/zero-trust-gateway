@@ -3,6 +3,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
 import { createApp } from '../src/bootstrap';
 import { LOOPBACK_HOST } from '../src/config/app-config';
+import { appTestEnv } from './support/auth-test-env';
 
 /**
  * HTTP behaviour of the application built by the shared createApp()
@@ -14,6 +15,8 @@ describe('Gateway API HTTP behaviour (e2e, shared app configuration)', () => {
   let baseUrl: string;
 
   beforeAll(async () => {
+    // Synthetic database/authentication settings: startup validates them.
+    Object.assign(process.env, appTestEnv());
     app = await createApp({ logger: false });
     await app.listen(0, LOOPBACK_HOST);
     const address = app.getHttpServer().address() as AddressInfo;

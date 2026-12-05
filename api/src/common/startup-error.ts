@@ -1,7 +1,15 @@
 import {
+  AUTH_CONFIG_ERROR_MESSAGES,
+  AuthConfigError,
+} from '../auth/auth-config';
+import {
   CONFIG_ERROR_MESSAGES,
   ConfigValidationError,
 } from '../config/app-config';
+import {
+  DATABASE_CONFIG_ERROR_MESSAGES,
+  DatabaseConfigError,
+} from '../database/database-config';
 
 /** Used whenever an error is not on an allowlist. */
 export const GENERIC_STARTUP_FAILURE = 'Startup failed (details withheld)';
@@ -28,7 +36,8 @@ function lookup(
 /**
  * Returns a safe, one-line description of a startup failure for the log.
  *
- * Only fixed text is returned: allowlisted configuration messages,
+ * Only fixed text is returned: allowlisted configuration messages (API,
+ * database and authentication settings),
  * allowlisted system error codes, or a generic fallback. The error's own
  * name, message, code text, paths and stack are never copied into the
  * output, and hostile objects (throwing getters, proxies) cannot make
@@ -36,8 +45,21 @@ function lookup(
  */
 export function describeStartupError(error: unknown): string {
   try {
-    if (error instanceof ConfigValidationError) {
-      const message = lookup(CONFIG_ERROR_MESSAGES, error.setting);
+    // Each configuration error maps its setting name to a fixed message;
+    // the supplied value is never part of the output.
+    const message =
+      error instanceof ConfigValidationError
+        ? lookup(CONFIG_ERROR_MESSAGES, error.setting)
+        : error instanceof DatabaseConfigError
+          ? lookup(DATABASE_CONFIG_ERROR_MESSAGES, error.setting)
+          : error instanceof AuthConfigError
+            ? lookup(AUTH_CONFIG_ERROR_MESSAGES, error.setting)
+            : undefined;
+    if (
+      error instanceof ConfigValidationError ||
+      error instanceof DatabaseConfigError ||
+      error instanceof AuthConfigError
+    ) {
       return message !== undefined
         ? `Invalid configuration: ${message}`
         : GENERIC_STARTUP_FAILURE;

@@ -5,6 +5,7 @@ import { createConnection, createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
+import { appTestEnv } from './support/auth-test-env';
 
 export const API_ROOT = join(__dirname, '..');
 export const COMPILED_MAIN = join(API_ROOT, 'dist', 'main.js');
@@ -120,7 +121,9 @@ export interface SpawnOptions {
 /**
  * Starts the compiled API with a minimal, explicit environment
  * (the developer's own environment variables are not passed through, and
- * no .env file is loaded unless nodeArgs ask for one).
+ * no .env file is loaded unless nodeArgs ask for one). Synthetic database
+ * and authentication settings (appTestEnv) are included so startup
+ * validation passes; `env` overrides them.
  */
 export function spawnApi(
   env: Record<string, string>,
@@ -129,7 +132,12 @@ export function spawnApi(
   let output = '';
   const child = spawn(process.execPath, options.nodeArgs ?? [COMPILED_MAIN], {
     cwd: options.cwd ?? API_ROOT,
-    env: { PATH: process.env['PATH'] ?? '', NO_COLOR: '1', ...env },
+    env: {
+      PATH: process.env['PATH'] ?? '',
+      NO_COLOR: '1',
+      ...appTestEnv(),
+      ...env,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout?.on('data', (chunk: Buffer) => (output += chunk.toString()));
