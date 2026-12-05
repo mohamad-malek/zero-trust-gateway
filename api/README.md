@@ -2,7 +2,9 @@
 
 The REST API of the Zero-Trust Gateway. It is a NestJS **modular monolith**: one deployable application, split into feature modules. Each feature module (authentication, access requests, certificates and so on) will live in its own folder under `src/`.
 
-Currently implemented: the application foundation, a liveness endpoint and the database foundation (Prisma schema, migration, seed and a database module that no feature uses yet). LDAP, authentication, authorization and SSH certificate features are not implemented yet.
+Currently implemented: the application foundation, a liveness endpoint, the database foundation (Prisma schema, migrations, seed, database module) and **authentication** (LDAPS password check, TOTP MFA enrollment, login, short-lived access tokens and `GET /api/v1/me`). Access requests, general authorization (RBAC on routes), SSH certificates, the gateway shell and the CLI are not implemented yet.
+
+The authentication feature is verified with mocked LDAP and a real local PostgreSQL database. It has **not** been verified against the live FreeIPA server yet (see [Limitations](#limitations)).
 
 ## Runtime versions
 
@@ -13,6 +15,10 @@ Currently implemented: the application foundation, a liveness endpoint and the d
 | NestJS       | 11.2.12 (`@nestjs/common`, `core`, `platform-express`, `testing`) | `package.json` (exact pins)                                  |
 | TypeScript   | 5.9.3                                                             | `package.json`                                               |
 | HTTP adapter | Express 5.2.1 (through `@nestjs/platform-express`)                | transitive                                                   |
+| LDAP client  | `ldapts` 9.3.6                                                    | `package.json` (exact pin)                                   |
+| TOTP         | `otplib` 13.6.0                                                   | `package.json` (exact pin)                                   |
+| QR code      | `qrcode` 1.5.4 (`@types/qrcode` 1.5.6, development only)          | `package.json` (exact pins)                                  |
+| JWT          | `@nestjs/jwt` 11.0.2 (CommonJS; 12.x is ESM-only)                 | `package.json` (exact pin)                                   |
 
 `.npmrc` sets:
 
@@ -29,6 +35,24 @@ api/
 │   ├── main.ts                    # Entry point: safe logger, config validation, start, safe exit
 │   ├── bootstrap.ts               # Shared app setup used by main.ts and the E2E tests
 │   ├── app.module.ts              # Root module
+│   ├── auth/                      # Authentication feature module
+│   │   ├── auth.module.ts
+│   │   ├── auth-config.ts         # LDAP_* / AUTH_* validation (fail fast)
+│   │   ├── auth.controller.ts     # /auth/login, /auth/mfa/{enroll,verify,activations}
+│   │   ├── me.controller.ts       # GET /me
+│   │   ├── auth.service.ts        # Login flow
+│   │   ├── primary-authenticator.ts # LDAP lookup + account state + password bind
+│   │   ├── account-state.repository.ts # Atomic SQL for lockout, MFA and audit
+│   │   ├── attempt-admission.ts   # Admits one credential check per account
+│   │   ├── attempt-lock.ts        # Per-account advisory lock; fenced result transactions
+│   │   ├── auth-errors.ts         # Generic errors, no-store, exception filter
+│   │   ├── failure-pacing.ts      # Bounded minimum duration of 401 responses
+│   │   ├── dto/                   # Strict request body parsing
+│   │   ├── guards/                # Access-token guard, source throttle guard
+│   │   ├── ldap/                  # LDAPS client (ldapts) and directory session
+│   │   ├── mfa/                   # TOTP, AES-256-GCM secret envelope, enrollment
+│   │   ├── throttle/              # In-memory per-source attempt limit
+│   │   └── tokens/                # HS256 access and enrollment tokens
 │   ├── common/
 │   │   ├── body-parser-errors.ts  # Generic responses for invalid request bodies
 │   │   ├── safe-console-logger.ts # Logger that withholds error details
@@ -58,6 +82,24 @@ Configuration comes from environment variables. It is validated **before** the a
 | `PORT`   | `3000`      | Whole number 1–65535, decimal digits only (no sign, no leading zero, no spaces)                     |
 | `HOST`   | `127.0.0.1` | Must be exactly `127.0.0.1`. Any other value (`0.0.0.0`, `::`, `localhost`, a LAN IP) stops startup |
 
+**Database** (`DB_*`): see [Database](#database). Required at startup, because the authentication module uses the database.
+
+**Authentication.** All of these are validated at startup; a missing or invalid value stops startup with a fixed message that never contains the value.
+
+| Variable                  | Default | Rule                                                                                                                                       |
+| ------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `LDAP_URL`                | none    | `ldaps://<host name>[:port]` only. Plain `ldap://`, StartTLS, IP literals, paths and credentials in the URL are refused. Default port 636. |
+| `LDAP_CA_FILE`            | none    | Absolute path to the PEM CA that signed the directory certificate. It replaces Node's default trust roots for LDAP.                        |
+| `LDAP_BIND_DN`            | none    | DN of the read-only service account used for the user search.                                                                              |
+| `LDAP_BIND_PASSWORD`      | none    | Secret. Service account password.                                                                                                          |
+| `LDAP_USER_BASE_DN`       | none    | Search base for users, for example `cn=users,cn=accounts,dc=...`.                                                                          |
+| `LDAP_TIMEOUT_MS`         | `5000`  | 1000–30000. Connect and operation timeout.                                                                                                 |
+| `AUTH_JWT_SIGNING_KEY`    | none    | Secret. Base64, 32–128 random bytes. Separate per-purpose HS256 keys are derived from it with HKDF-SHA256.                                 |
+| `AUTH_MFA_ENCRYPTION_KEY` | none    | Secret. Base64, exactly 32 random bytes (AES-256). Must differ from the JWT key.                                                           |
+| `AUTH_MFA_KEY_ID`         | `1`     | 1–255. Written into every MFA secret envelope, so a later key rotation can tell keys apart.                                                |
+
+Generate a key with `openssl rand -base64 32`. Keep secrets out of Git and out of `.env.example`; the MFA encryption key must never be stored in PostgreSQL.
+
 The API binds only to IPv4 loopback. In the planned deployment, a TLS reverse proxy (nginx on port 443) on the Gateway host forwards requests to it. That proxy is not part of this package.
 
 `npm start` runs `node --enable-source-maps --env-file-if-exists=.env dist/main.js`. Node.js itself loads `.env` from the **current working directory** if the file exists (no `dotenv` package is used). Variables already set in the environment take precedence over values in the file. Copy `.env.example` to `.env` for local changes; `.env` files are ignored by Git.
@@ -82,7 +124,10 @@ npm run lint
 npm run format:check
 npm test                # Unit tests
 npm run test:e2e        # Clean build, then E2E tests
+npm run test:db         # Real-database tests (resets zt_test only; see Database)
+npm run test:db:auth    # Real-database authentication tests (resets zt_test only)
 npm run test:cov        # Unit tests with coverage (written to coverage/, ignored by Git)
+npm run audit:outbox -- status   # Operator: pending audit events (see Audit outbox recovery)
 npm audit --omit=dev    # Production dependency audit
 npm audit               # Full dependency audit
 ```
@@ -91,13 +136,91 @@ npm audit               # Full dependency audit
 
 ## Endpoint
 
-| Method | Path             | Response              |
-| ------ | ---------------- | --------------------- |
-| GET    | `/api/v1/health` | `200 {"status":"ok"}` |
+| Method | Path                           | Auth                          | Body (JSON)                              | Success response                                                          |
+| ------ | ------------------------------ | ----------------------------- | ---------------------------------------- | ------------------------------------------------------------------------- |
+| GET    | `/api/v1/health`               | none                          | none                                     | `200 {"status":"ok"}`                                                     |
+| POST   | `/api/v1/auth/login`           | none                          | `username`, `password`, `totp`           | `200 {accessToken, tokenType:"Bearer", expiresIn:1800, expiresAt}`        |
+| POST   | `/api/v1/auth/mfa/activations` | access token, role `senior`   | `userId`                                 | `201 {activationCode, expiresAt}`                                         |
+| POST   | `/api/v1/auth/mfa/enroll`      | none (activation code inside) | `username`, `password`, `activationCode` | `200 {secret, otpauthUri, qrCodeDataUrl, enrollmentToken, expiresIn:600}` |
+| POST   | `/api/v1/auth/mfa/verify`      | enrollment token              | `totp`                                   | `200 {mfaEnabled:true}`                                                   |
+| GET    | `/api/v1/me`                   | access token                  | none                                     | `200 {id, username, fullName, email, status, mfaEnabled, roles}`          |
 
-Every other path returns 404, including `/`, `/health` and `/api/v1`.
+Every other path returns 404, including `/`, `/health` and `/api/v1`. Authentication bodies must be `application/json` with exactly the listed string fields. Authentication responses carry `Cache-Control: no-store`.
 
 This is a **liveness** check: it only shows that the process is running and serving HTTP. It does **not** check PostgreSQL, LDAP, the SSH CA or any other dependency, and must not be used as a readiness signal. Dependency status reporting is planned.
+
+## Authentication
+
+**Account provisioning.** Users are never created automatically. A local `users` row must already exist with `ldap_id` equal to the user's FreeIPA `ipaUniqueID`, `status = ACTIVE` and the intended roles. The username is only used to find the directory entry; the stable `ipaUniqueID` decides which local account it is. Creating users and roles is a separate, later feature.
+
+**Login** (`POST /auth/login`):
+
+1. The per-source throttle runs first (see below).
+2. The service account binds over LDAPS and searches for exactly one entry with `uid=<username>` (filter values are escaped by `ldapts`; usernames are also limited to `[a-z0-9_.-]`, 1–32 characters). The search uses the LDAP simple paged results control (page size 2) and sends **at most two** search requests; it does **not** use the `sizeLimit` option: with `sizeLimit` set, the pinned `ldapts` 9.3.6 returns a truncated (`sizeLimitExceeded`) result as if it were complete. An identity is accepted only after a successful, complete search that fits in the first page: any non-success final status, any search reference (referrals are never followed), a continuation cookie on the first page (the second request is only made to see it, its result is always refused and a third request is never sent), zero or two entries, a missing or malformed `ipaUniqueID`, or `nsAccountLock=TRUE` is refused. See **Directory search bound** below for what the client cannot limit.
+3. The local account is found by `ldap_id`. **Attempt admission** (below) then runs: the account's attempt lock is taken, and an administrative `LOCKED` status, an active temporary lockout or 5 confirmed failures in the current window are refused here, **before** the user's password is checked.
+4. Only an admitted attempt for a provisioned account checks the password, with a bind as the user's own DN. No user bind is ever made for an unknown, filtered, ambiguous, incomplete, disabled, unprovisioned, locked or not-admitted identity, because such a bind would reach a real directory account and could count against its FreeIPA password policy. An empty password is never sent (LDAP would treat it as an anonymous bind and "succeed"). Every `401` from login, enroll and verify is held back to at least 300 ms after the request started, to narrow the timing difference between refusals with and without a bind. This padding is bounded; it does not make responses indistinguishable.
+5. MFA must be enabled. The stored secret is decrypted and the TOTP code is checked (6 digits, 30-second steps, at most one step before or after the current one).
+6. One conditional SQL `UPDATE` then completes the login: it re-checks `ACTIVE`, MFA still enabled with the same secret, no temporary lockout, and that the TOTP step is newer than the last used one. It stores the step, clears the failure counter and writes the `auth.login.succeeded` audit event in the same transaction. Only after this commits is the access token signed. Two requests with the same code: at most one succeeds.
+
+**Attempt admission, failure counting and lockout.** Every credential check (login password and TOTP code, enrollment password, MFA confirmation code) runs inside an **attempt**:
+
+1. **Attempt lock.** The API takes a per-account PostgreSQL advisory lock (`pg_try_advisory_lock`, session level) on a connection from a small dedicated pool. It never waits: if another attempt for the same account is in progress in any API process, the request is refused at once (`401`, audited as `attempt_in_progress`, not counted) before any check. So at most **one** credential check per account runs at a time, across all processes. The lock is held outside any transaction and holds no row lock, so it never takes part in the lock order below and the audit-chain lock is never held during a directory call.
+2. **Admission check.** On the locked account row, at the current database time: an administrative `LOCKED` status, an active temporary lockout, or 5 confirmed failures in the current 15-minute window refuse the attempt. Admission **writes nothing**.
+3. **Check, then one result.** The password or code is checked. Then at most one result is written (a second write for the same attempt is refused):
+   - **wrong password or wrong TOTP code**: one **confirmed failure** is added, in the window that is current when the result is written. A window older than 15 minutes is replaced by a new one that starts at 1, so a result that arrives late can never lock the account from an expired window. The write that makes the count reach 5 starts the 15-minute temporary lockout, exactly once per window;
+   - **full login success**: the failure state is reset in the same transaction that records the TOTP step, but **only if it is still the state the attempt was admitted with**, so a late success can never clear a newer lockout or newer failures;
+   - **anything else** (a replayed TOTP code, a lost race, MFA not enabled, a successful enrollment step, a directory or database error): nothing is written to the failure state.
+4. **End.** The lock is always released (in a `finally` block).
+
+`failed_login_count` therefore holds confirmed failures only. Attempts in progress, and attempts refused because another one was in progress, are never counted and can never start a lockout.
+
+**Fencing: a result is written only while the attempt still owns the account.** The admission check and every result write (failure count, login success, enrollment start, MFA confirmation) run as transactions **on the lock session itself**, the database connection that holds the attempt lock. A session-level advisory lock lasts exactly as long as its session. So if the lock session ends (network failure, server-side kill, the 60-second hold limit), PostgreSQL releases the lock, a replacement attempt may take it, and the old attempt can write nothing more: its session no longer exists. This does not depend on the application noticing the loss. When it does notice (connection error, hold limit), the attempt is aborted at once: no new check is started, and a password bind in progress is cancelled by closing its directory connection. The request returns `503` with no token, no enrollment secret and no MFA change.
+
+**Confirmed failures: one durable path (audit outbox).** A wrong password or code is recorded in two steps:
+
+1. **Enqueue**, in **one** transaction on the lock session: the counter increment (and, at the 5th failure, the 15-minute lockout) and a plain `INSERT` of the audit event into `gateway.audit_outbox`. The event id is the attempt id. This transaction does not take the audit-chain lock, so a busy or blocked audit chain cannot undo a counted failure. A second event with the same id fails on the primary key and rolls back its counter change too, so one attempt can never be counted twice.
+2. **Deliver**, after the enqueue is acknowledged: one bounded call of `gateway.audit_outbox_deliver(event id)`. In one transaction it locks the outbox row, appends exactly one entry to the audit hash chain (through the normal trigger) with the original `eventId` and `eventCreatedAt` in the hashed details, and marks the row delivered. Delivered rows are kept as deduplication records.
+
+What the caller sees:
+
+- enqueue committed and delivered: the normal `401`;
+- enqueue committed, delivery failed or timed out (for example the audit chain is blocked): the failure **is** counted and the event stays **pending** (durable); `AUDIT EVENT PENDING` is logged; `503`. The operator delivers it later (see **Audit outbox recovery**);
+- enqueue definitely rolled back, or the lock was lost before `COMMIT`: nothing was recorded; `FAILURE NOT RECORDED` is logged; `503`;
+- `COMMIT` sent but not acknowledged: **never retried**. It may or may not have committed; `FAILURE OUTCOME UNKNOWN` is logged with the event id and the lock session's server process id, for reconciliation; `503`.
+
+A `COMMIT` error counts as a proven rollback only if the answer establishes it: a `ROLLBACK` command tag, or SQLSTATE `40001`, `40002`, `40P01` or class `23`. Everything else, including `08007` (transaction_resolution_unknown) and `40003` (statement_completion_unknown), a timeout, a lost connection or a fatal error, is an **unknown** outcome. A successful login, enrollment start or confirmation with an unknown outcome returns `503`, issues nothing and logs `OUTCOME UNKNOWN`; its audit entry, if it committed, carries the `attemptId`. Every request that fails closed with `503` also logs a sanitized `AUTH UNAVAILABLE` alert (error class and code only), including during a complete database outage. Log lines contain only fixed text, ids, counters, SQLSTATE codes and error class names, never passwords, codes, secrets, tokens or error messages.
+
+Release of the attempt lock is bounded on every path: a failed unlock ends the database session (PostgreSQL then releases the lock); a crashed or killed process ends its session; an attempt still running after 60 seconds loses its lock; and if the application host becomes unreachable, PostgreSQL ends the idle lock session after 90 seconds (`idle_session_timeout`, set for these sessions only). When the lock pool (4 connections per process) is exhausted, new attempts fail closed with `503` after 3 seconds. Administrative `LOCKED` is separate and is never cleared by the API.
+
+**Transactions and locks.** Every authentication transaction sets `lock_timeout` to 3 seconds, so a request never waits indefinitely for a row or for the audit chain; a timed-out wait rolls back and returns `503`. Locks are always taken in the same order: `users` rows in ascending id order, then the issuer role row, then (in the last statement) the audit-chain lock. Decisions are made by a statement that runs **after** those locks are held, using `clock_timestamp()`, so a lock wait cannot make the decision use an older snapshot or an older time (an activation code that expires during a lock wait is refused).
+
+**Directory search bound (deployment prerequisite).** The pinned `ldapts` sends the paged results control as **non-critical** and has no option to make it critical (`searchPaginated` builds the control itself, and `search()` refuses a paging control supplied by the caller). A directory server that ignores the control may answer one search with every matching entry; the client reads that whole response into memory before the application can refuse it (as ambiguous or incomplete). The application refuses such results and bounds the search time (`timeLimit` and the client timeout), but it **cannot bound the response size**. Before production use, the operator must therefore verify on the FreeIPA server that the service account's paged searches are honoured, and set a small result ceiling for the service account (389 Directory Server `nsSizeLimit` and `nsPagedSizeLimit` on the service account entry). With that ceiling, an oversized result ends with `sizeLimitExceeded`, which the application (searching without `sizeLimit`) refuses. This is a mandatory deployment step and has not been done or verified.
+
+**Source throttle.** At most 10 attempts per 60 seconds per client address on `login`, `enroll` and `verify` (then `429`). The address is the TCP peer address; `X-Forwarded-For` is ignored. The table is in memory, capped at 10,000 addresses.
+
+**MFA enrollment.** No user can turn on MFA alone with only a password:
+
+1. A `senior` user issues a one-time activation code for another, `ACTIVE` account that has no MFA yet (`POST /auth/mfa/activations`). Self-issuance is refused. The code is 32 random bytes (base64url). Only its SHA-256 hash is stored, it expires after 15 minutes, and issuing a new code replaces the old one.
+2. The user calls `POST /auth/mfa/enroll` with their LDAP password and the code. One conditional `UPDATE` consumes the code (hash matches, not expired, account still `ACTIVE`, MFA not enabled, no lockout, issuer unchanged and still authorized) and stores a new pending secret, encrypted. The response contains the secret, the `otpauth://` URI and a QR code, plus a 10-minute **enrollment token** that is bound to this exact pending secret.
+3. The user calls `POST /auth/mfa/verify` with the enrollment token and a code from their app. MFA is enabled only if the account still holds that same pending secret. The enrollment token is not an access token and is refused by every protected route.
+
+**Issuer authorization point.** Issuance locks the issuer and target rows and the `senior` role row; consumption (enrollment start) locks the account and issuer rows and the role row. A fresh statement then checks, at the current database time, that the issuer is `ACTIVE`, has MFA enabled, is not temporarily locked and still holds `senior`. That statement is the **authorization decision point**; the operation takes effect in the same transaction. Ordering under `READ COMMITTED` (an accepted design decision):
+
+- a revocation (status change, lockout, role rename or removal of the `senior` membership) that committed **before** the decision point causes denial;
+- a revocation that overlaps an operation already past its decision point may be ordered **after** that operation. Status and lockout changes and role renames wait for the operation's row locks; a membership `DELETE` on `user_roles` does not (the runtime role cannot lock those rows) and is simply ordered after it;
+- an issued code grants nothing by itself: its **consumption** makes a **new** decision about the issuer at that time, so a revocation committed before enrollment starts stops the code from being used.
+
+No trigger or extra grant is used for this.
+
+Enabled MFA is never replaced through the API, and there is no public MFA reset. **Interrupted enrollment:** if the user never completes `verify` (lost the QR code, token expired), a `senior` issues a new activation code and the user enrolls again; the new pending secret replaces the unconfirmed one. A lost device after MFA is enabled needs an administrator procedure that does not exist yet; there is no password-only bypass. **Bootstrap:** the first `senior` cannot receive a code from another `senior`. That uses the existing owner-only bootstrap path in the database (a code with no issuer, written by the migration role, audited by a trigger). It is an operator action, never an API call.
+
+**MFA secret storage.** AES-256-GCM with a key that is only in the environment (`AUTH_MFA_ENCRYPTION_KEY`). Envelope: `version (1 byte) | key id (1 byte) | nonce (12 random bytes) | ciphertext | tag (16 bytes)`. The additional authenticated data binds the envelope to the format version, key id and **user id**, so a secret copied to another user's row does not decrypt. Any failure (wrong key, tampering, wrong user) is fail-closed and gives a generic `503`.
+
+**Access tokens.** HS256 JWT, valid exactly 30 minutes. Claims: `iss`, `aud`, `sub` (internal user UUID), `jti`, `typ`, `iat`, `exp`, and nothing else. Verification pins the algorithm and the header, checks issuer, audience, purpose, exact claim set and lifetime, with zero clock tolerance. Access and enrollment tokens use different derived keys, audiences and `typ` values. On every request the guard reloads the account: it must exist, be `ACTIVE`, not temporarily locked, and have MFA enabled. Roles are read from the database each time, so role changes apply immediately. There are no refresh tokens.
+
+**Errors.** Every authentication failure returns the same `401 {"message":"Authentication failed"}` (missing or invalid tokens: `Authentication required`). Directory or database problems return `503 Authentication service unavailable`. Bodies never include passwords, codes, secrets, tokens or the reason.
+
+**Audit events** (in the existing hash chain): `auth.login.succeeded`, `auth.login.failed`, `mfa.activation.issued`, `mfa.activation.denied`, `mfa.enrollment.started`, `mfa.enrollment.completed`, `mfa.enrollment.failed`. Details contain a reason code, the source address and counters, never secrets. Successful events are written in the same transaction as the state change, so a rolled-back change records no success. Rejected attempts are written in their own transaction, so they are kept.
 
 ## Security controls
 
@@ -122,7 +245,7 @@ This is a **liveness** check: it only shows that the process is running and serv
   - Error messages, error objects and stack traces are dropped.
   - Startup failures are reported by `describeStartupError()`. It prints only fixed text: an allowlisted configuration message, an allowlisted system error (`EADDRINUSE`, `EACCES`, `EADDRNOTAVAIL`), or a generic fallback.
 - **Graceful shutdown** on SIGTERM/SIGINT (`enableShutdownHooks`).
-- **No credentials** or authentication placeholders in the code.
+- **No credentials in the code.** Authentication secrets come only from the environment and are never logged.
 - **Dependency hygiene.** Dependencies are pinned to exact versions, and install scripts are disabled.
 
 ## Tests
@@ -143,6 +266,27 @@ This is a **liveness** check: it only shows that the process is running and serv
     - exit code 1 for invalid configuration and a busy port, with sanitised logs;
     - absence of submitted values from the server log;
     - the `npm start` command with a temporary `.env` file in a temporary working directory. Any existing local `.env` file is never read or changed.
+  - `test/auth.e2e-spec.ts`: authentication routes without a database or directory: strict body validation, generic errors, `503` when LDAP or PostgreSQL is unreachable, token rejection (missing, malformed, tampered, wrong algorithm, issuer, audience, purpose, expired), the source throttle ignoring `X-Forwarded-For`, no secrets in logs, and startup refusal of `ldap://`, missing or weak keys.
+  - `test/ldaps-tls.e2e-spec.ts`: the **real** `ldapts` client against local TLS listeners with a throwaway CA: a trusted certificate completes the handshake; an untrusted issuer, a wrong host name, a plain-TCP server, a silent server and a closed port all fail closed, and no LDAP data or password is sent to them. This is a transport test, not a FreeIPA test.
+  - E2E tests that start the application get synthetic settings (random keys, a throwaway CA, an unresolvable `.invalid` LDAP host, a closed database port) from `test/support/auth-test-env.ts`.
+- **Unit tests for authentication** (`src/auth/**/*.spec.ts`): configuration validation, the MFA envelope (round trip, tampering of each part, wrong key, wrong key id, wrong user), TOTP (RFC 6238 vectors, step boundaries, malformed codes), tokens, request parsing (including LDAP filter and DN characters), the LDAP session with a fake client (empty password, ambiguity, identity checks, unbind on every path), the throttle, the error filter and the login service decisions.
+- **Directory search transport tests** (`test/ldap-search.e2e-spec.ts`): the **real** `ldapts` client over TLS against a scripted local LDAP server (`test/support/fake-ldap-server.ts`). They show the `sizeLimit` truncation behaviour of the pinned client, and that a truncated result, a search reference, a non-success status or a result that needs a second page is refused. They count the search requests on the wire (one for a complete result; never more than two, even against a server that keeps sending cookies), show that the pinned client sends the paging control as non-critical, and that refused identities cause no user bind on the wire. This is not a FreeIPA test.
+- **Real-database authentication tests** (`npm run test:db:auth`, `test/db/auth/`): the full HTTP application against `zt_test`, with a **fake** directory in place of FreeIPA. They cover login, lockout across the window and a restart, concurrent logins with one code (exactly one token), 20 concurrent wrong passwords (one check at a time; counter and audit match the checks actually made), a success racing a newer lockout, activation issuance rules, the full enroll/verify/login flow, code reuse and expiry, 8 concurrent enrollments with one code (exactly one succeeds), the owner-only bootstrap, `GET /me` re-checks after role, status and MFA changes, and audit chain validity. They also cover, with two independent application instances on one database (`admission.db-spec.ts`): waves of 20 concurrent wrong passwords run one check at a time and exactly 5 in total; the same for wrong TOTP codes, enrollment passwords and MFA confirmation; one confirmed failure while four more attempts arrive starts no lockout; four confirmed failures and a pending valid login: no premature lockout, the login succeeds; the 5th confirmed failure (passwords and codes mixed) starts exactly one lockout; a failure confirmed after its window expired starts a new window; a delayed success cannot clear a lockout, an administrative lock or a newer failure; a duplicate or stale result cannot change newer counters; a lock held by another OS process refuses attempts until that process is killed; audit failure at the threshold (`503`, no token, lockout still recorded). Lock ownership loss (`lock-ownership.db-spec.ts`): the original attempt's lock session is ended while it is in progress, a replacement is admitted on the other instance before the original finishes, then the original continues; it cannot count a failure, issue a token, start or confirm enrollment, or reset the newer lockout. Each fence case runs twice: with normal loss detection, and with the in-memory ownership flag forced to "held", so only the database fence stops it. Also: a bind in flight is cancelled on socket loss at the 5-failure threshold (exactly one lockout); the hold limit aborts an attempt during a slow bind. Mutation checks: running the result writes on an ordinary pool connection instead of the lock session makes these tests fail. Audit outbox (`audit-outbox.db-spec.ts`):
+  - the 5th failure commits one increment, one lockout and one outbox event, and every event is delivered exactly once with its id and time;
+  - an outbox `INSERT` failure, or a duplicate event id, rolls back the increment and the lockout;
+  - audit-chain contention leaves a durable pending event and returns `503`, and the pending count is exact before and after recovery;
+  - recovery appends exactly one chained entry, and repeating it changes nothing;
+  - a rolled-back delivery keeps the event pending;
+  - a lost delivery acknowledgement causes no duplicate;
+  - concurrent recovery workers and runtime deliveries cause no duplicate, including a deterministic overlap that waits on the row lock;
+  - `COMMIT` acknowledgements lost before the real commit (`08007`, `40003`) and after it (`40003`) are classified unknown, sent once, and reconciled correctly from committed evidence;
+  - success entries carry the `attemptId`;
+  - the runtime cannot read, change or delete outbox rows or run recovery, and function ownership, `PUBLIC` and `search_path` are checked;
+  - a hostile caller `search_path` cannot redirect the delivery (with a control showing that the hostile objects would otherwise be used);
+  - the row guards and checks hold even for the owner;
+  - a complete database outage fails closed with sanitized alerts.
+
+  Mutation checks on the delivery function (without the row lock, or without the "already delivered" check) make these tests fail. The attempt lock itself (`attempt-lock.db-spec.ts`) is tested with independent pools, a killed process, a terminated session, the hold limit, the server idle timeout and pool exhaustion. With real row locks held by a separate transaction: issuer role removal, issuer `LOCKED` and issuer lockout during issuance and consumption; an activation code that expires while its request waits for a lock; concurrent cross-account operations without deadlock. Audit-append failures are real: a separate transaction holds the audit-chain lock, so the application's append times out and PostgreSQL rolls the transaction back (no token, code or secret is returned; nothing is weakened). A log-hygiene test captures all application output. They use the same guarded `zt_test` reset as `test:db`, in a separate Jest configuration because they add users to the shared fixture.
 
 ## Database
 
@@ -165,7 +309,7 @@ PostgreSQL 16 through Prisma 7.10.1 (`prisma-client` generator, `@prisma/adapter
 
 There is no setting to disable TLS.
 
-**Schema.** Nine tables: `users`, `roles`, `user_roles`, `servers`, `role_permissions`, `access_requests`, `certificates`, `sessions` and `audit_log`. The migration (`prisma/migrations/`) adds reviewed SQL that Prisma cannot express:
+**Schema.** Ten tables: `users`, `roles`, `user_roles`, `servers`, `role_permissions`, `access_requests`, `certificates`, `sessions`, `audit_log` and `audit_outbox` (added by the fourth migration, see **Audit outbox**). The migration (`prisma/migrations/`) adds reviewed SQL that Prisma cannot express:
 
 - CHECK constraints: formats, ranges, a 60-minute maximum session, decision lifecycle, no self-decision, certificate and revocation consistency;
 - the composite foreign key that keeps a session's certificate on the same request;
@@ -177,7 +321,35 @@ The `users` table already holds fields for the authentication feature:
 - persistent login-failure and temporary lockout state (finite timestamps only);
 - a single-use MFA activation credential, stored as a SHA-256 hash only, valid for at most 15 minutes, with finite timestamps. It must name the issuing user. A credential without an issuer is reserved for operator bootstrap: only the table owner (the migration role, never the runtime role) may write one, and the database records one `mfa.activation.bootstrap_issued` audit event in the same transaction. The authorization check runs in a BEFORE trigger; the event is written by an AFTER row trigger, so a row skipped by `ON CONFLICT DO NOTHING` or rejected by a constraint records no event.
 
-Migrations are forward-only: `20261205190000_initial_schema`, then `20261205230000_audit_hash_v2_and_mfa_limits`, then `20261205233000_mfa_bootstrap_audit_after_trigger`. Applied migrations are never edited.
+Migrations are forward-only: `20261205190000_initial_schema`, then `20261205230000_audit_hash_v2_and_mfa_limits`, then `20261205233000_mfa_bootstrap_audit_after_trigger`, then `20261206120000_audit_outbox`. Applied migrations are never edited. The fourth migration is one explicit transaction (`BEGIN` … `COMMIT`): its table, triggers, functions, the `PUBLIC` revocations and the final grants become visible to other sessions together, or not at all, so there is never a moment when a new function still has PostgreSQL's default `PUBLIC EXECUTE`. It has been applied only to the disposable `zt_test`; it is **not yet applied** to `zt_dev` or to the lab IDP database.
+
+**Audit outbox** (`gateway.audit_outbox`, fourth migration):
+
+- Columns: `event_id` (UUID primary key, the attempt id), `created_at` (set by the database), `action`, `reason`, `actor_id`, `target`, `details` and nullable `delivered_at`.
+- Checks: the action must be `auth.login.failed` or `mfa.enrollment.failed`, and the reason `invalid_password` or `invalid_totp`. The target must be the actor's own `user:<id>`. `details` is an object of at most 512 bytes with only `source` (a string of at most 64 characters), `failedCount` (a number) and `lockoutStarted` (a boolean). Times must be finite.
+- Rows are kept: triggers reject `DELETE` and `TRUNCATE`, and allow only one change, setting `delivered_at` once with every other column unchanged. This applies to the owner too.
+- **Runtime role (`sna12_app`):** column-level `INSERT` on `event_id, action, reason, actor_id, target, details` only, and `EXECUTE` on `audit_outbox_deliver(uuid)`. It cannot read, update, delete or truncate outbox rows, set `created_at`/`delivered_at`, use `RETURNING`, or mark a row delivered except through the function.
+- **`audit_outbox_deliver(uuid)`:** `SECURITY DEFINER`, owned by the schema owner (the same trusted non-superuser definer as the audit-chain trigger), fixed SQL, every object schema-qualified, `search_path = pg_catalog, pg_temp`. `PUBLIC` has no `EXECUTE`. It returns `delivered`, `already_delivered` or `not_found`. Lock order: the outbox row, then the audit-chain lock.
+- **Operator functions** (owner only, `SECURITY INVOKER`, no `PUBLIC` or runtime `EXECUTE`): `audit_outbox_pending_count()`, `audit_outbox_pending(limit)` (ids and fixed fields only) and `audit_event_evidence(id)` (outbox state and the number of audit entries carrying the id as `eventId` or `attemptId`).
+
+**Audit outbox recovery** (operator; connect as the schema owner with verified TLS, by setting `DB_USER`/`DB_PASSWORD` to that role, never the runtime role, which the database refuses):
+
+```bash
+npm run build
+npm run audit:outbox -- status                 # pending=<n>
+npm run audit:outbox -- list [limit]           # pending events, oldest first
+npm run audit:outbox -- deliver [limit]        # deliver pending events, one transaction each
+npm run audit:outbox -- inspect <id> [backend-pid]
+```
+
+- `AUDIT EVENT PENDING` in the log: run `deliver`, then check that `status` reports `pending=0`. Delivery is idempotent and safe to repeat or run concurrently: each event gets exactly one chained entry.
+- `FAILURE OUTCOME UNKNOWN` or `OUTCOME UNKNOWN` in the log: take the event or attempt id and the `backend=` process id from that line, then run `inspect <id> <backend-pid>` on the **primary**. `inspect` first checks whether that backend has exited, and only **then** reads the committed evidence in a new statement. So a transaction that commits while you check can never be reported as "no evidence".
+  - `conclusion=committed`: the transaction committed. This answer is definitive whenever it appears. For a failure, a `pending` outbox state means you should run `deliver`.
+  - `conclusion=unresolved_session_alive`: the original backend still existed when checked, so absent evidence is only provisional. Wait, then run `inspect` again.
+  - `conclusion=unresolved_no_backend_id`: no backend pid was given, so absent evidence is only provisional. Find the `backend=` value in the log line and run `inspect` again with it. Never treat this answer as "not committed".
+  - `conclusion=no_committed_evidence`: the original backend had exited **before** the evidence was read, and nothing durable exists for that id. It did not commit, or it never reached durable storage, and it cannot be reconstructed: record the incident and keep the log line.
+  - Run `inspect` from a fresh session, not inside an open transaction (the CLI always does this).
+- Never edit `audit_log` or outbox rows by hand.
 
 **Audit log.** Append-only and hash-chained:
 
@@ -230,7 +402,7 @@ ZT_ENV_FILE=~/.local/share/zt-gateway-dev/test.env npm run test:db   # resets zt
   - **Settings:** `test.env` must name `localhost`, `zt_test`, the test migration role and a fixture id.
   - **Server:** the server must report the same database and role, with no `SET ROLE` and no superuser, and the marker must match them. It must also be admin-owned and read-only for that role, with no table-level or column-level write privilege. This check runs on the same connection and in the same transaction as the `DROP` statements.
 - **Default settings file.** Without `ZT_ENV_FILE`, the tests read `test.env` from `$XDG_DATA_HOME/zt-gateway-dev/`, or `~/.local/share/zt-gateway-dev/` when `XDG_DATA_HOME` is unset. Sandboxed editors (for example the VS Code Flatpak) set their own `XDG_DATA_HOME`, so set `ZT_ENV_FILE` there.
-- **Jest flag.** The script starts Jest with `--experimental-vm-modules`. Prisma Client loads its WASM query compiler with a dynamic `import()`, which Jest's sandbox only allows with this flag. The built application does not need it.
+- **Jest flag.** All test scripts start Jest with `--experimental-vm-modules`. Prisma Client loads its WASM query compiler with a dynamic `import()`, and `otplib` loads the ESM-only `@scure/base` package; Jest's sandbox only allows both with this flag. The built application does not need it.
 - **CI.** CI only validates the schema and generates the client. It does not run the database tests.
 
 ## Dependency audit policy
@@ -253,7 +425,20 @@ ZT_ENV_FILE=~/.local/share/zt-gateway-dev/test.env npm run test:db   # resets zt
 ## Limitations
 
 - Liveness only; no database or LDAP status yet.
-- The database module is not imported by the application yet; authentication will be its first user. No migration has been applied to the lab database on the IDP VM. That needs the migration role, ownership changes and grants there, which are a separate approved operation.
+- No migration has been applied to the lab database on the IDP VM. That needs the migration role, ownership changes and grants there, which are a separate approved operation.
+- **Authentication is not verified against live FreeIPA.** LDAP behaviour was tested with a fake directory and the TLS transport with local test listeners. Still to verify on the lab: the LDAPS certificate chain and host name of the IdP, that the service account can read `ipaUniqueID` and `nsAccountLock`, the bind DN format, and real lockout/password-policy interaction with FreeIPA.
+- **Lockout denial of service.** Anyone who knows a username can lock that account for 15 minutes with five wrong passwords. This is the required policy; the source throttle slows it but does not stop a distributed attempt.
+- **Single-process source throttle.** The per-source counter is in memory: it resets on restart and is not shared between processes. Behind the planned reverse proxy every request would come from the proxy address; trusted-proxy handling must be designed with the proxy. The persistent per-account lockout does not have these limits.
+- **Timing.** Refusals without a password bind (unknown, unprovisioned, locked) are padded to at least 300 ms, but a refusal that needs a slow bind can still take longer. Timing is narrowed, not made identical.
+- **One attempt per account at a time.** A second concurrent login, enrollment or confirmation for the same account is refused (`401`, not counted) even if its credentials are right; the user retries. A busy account holds one connection of the per-process lock pool (4); when that pool is exhausted, new attempts get `503`. If an attempt lock is lost (its database session ends during a check), a replacement attempt may start while the old directory bind is still being processed by the server: the old result is never used or written, but FreeIPA may still have counted that bind, and the API does not count it (at most one uncounted check per lock-loss event; such an event needs a database connection failure or the 60-second hold limit).
+- **An unrecorded check.** If the database cannot record a result (the lock was lost, the enqueue rolled back, or the outcome of `COMMIT` is unknown and it did not commit), the check happened but is not counted. The response is then always `503`, whatever the result was, so it reveals nothing, and the case is logged (`FAILURE NOT RECORDED` or `FAILURE OUTCOME UNKNOWN`).
+- **Audit outbox limits.** A counted failure whose delivery failed is durable but **pending**: it is in the chain only after the operator runs `deliver`. Pending events are found by `status`/`list`; there is no background worker or automatic alert beyond the application log. During a complete database outage nothing can be written, so the only signal is the application log (`AUTH UNAVAILABLE`, `FAILURE NOT RECORDED`, `FAILURE OUTCOME UNKNOWN`); an independent external journal is outside this gate. **Accepted least-privilege limitation:** the delivery function's `SECURITY DEFINER` owner is the trusted non-superuser schema owner (existing role architecture, the same as the audit-chain trigger), which holds more privileges than the function needs. What the function can do is limited by its fixed, schema-qualified SQL, the pinned `search_path` and its `EXECUTE` grants, not by the definer's privileges. A dedicated narrower definer role was considered and not adopted (it would need a new cluster role). `inspect` scans `audit_log` details without an index (acceptable at the current size).
+- **Issuer revocation ordering (accepted).** A `senior` membership removal that overlaps an issuance or enrollment already past its authorization decision point is ordered after it (see **Issuer authorization point**). This is the accepted Gate B design; no `user_roles` trigger or extra grant is planned for it.
+- **LDAP-only disablement.** Disabling an account only in FreeIPA (`nsAccountLock`) stops new logins, but an access token that was already issued stays valid until it expires (at most 30 minutes): the per-request check reads the local account, not the directory. To revoke access at once, also set the local account to `LOCKED`.
+- **Directory search size is not bounded by the client** (non-critical paging control in the pinned `ldapts`). Verified paging and a service-account size limit on FreeIPA are a mandatory deployment prerequisite (see **Directory search bound**).
+- **Live FreeIPA verification still needed:** that the server honours the paged results control for the service account and returns the first page with an empty cookie for a single match (otherwise every lookup is refused as incomplete: fail closed), the service-account size limits, and how FreeIPA's own password-failure counter and lockout interact with this API's counter (no user bind is made for refused identities, but every admitted wrong password does reach FreeIPA).
+- **No token revocation list.** A token stays valid until it expires, but each request re-checks the account in the database, so locking the account, removing MFA or changing roles takes effect immediately.
+- **No step-up MFA** on `/auth/mfa/verify` and no MFA reset for lost devices yet.
 - The Prisma CLI downloads its schema engine on first use (`ignore-scripts` skips the install script). It checks a SHA-256 checksum fetched over HTTPS from the same Prisma host; that is an integrity check, not an independent signature.
 - Configuration comes from environment variables only; a configuration file (`gateway.yaml`) is planned.
 - Logging uses the sanitising console logger. Structured JSON logging, and a redaction policy that allows safe diagnostic detail, are planned. Until then, error details (including those of unexpected 500 errors) are not logged.

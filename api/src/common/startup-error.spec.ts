@@ -1,4 +1,14 @@
+import {
+  AUTH_CONFIG_ERROR_MESSAGES,
+  AuthConfigError,
+  type AuthSetting,
+} from '../auth/auth-config';
 import { ConfigValidationError } from '../config/app-config';
+import {
+  DATABASE_CONFIG_ERROR_MESSAGES,
+  DatabaseConfigError,
+  type DatabaseSetting,
+} from '../database/database-config';
 import { GENERIC_STARTUP_FAILURE, describeStartupError } from './startup-error';
 
 const SENTINEL = 'SENTINEL_STARTUP_5d1a';
@@ -126,5 +136,32 @@ describe('describeStartupError', () => {
     ])('non-object value: %s', (_label, value) => {
       expect(describeStartupError(value)).toBe(GENERIC_STARTUP_FAILURE);
     });
+  });
+});
+
+describe('describeStartupError: database and authentication settings', () => {
+  it.each(Object.keys(DATABASE_CONFIG_ERROR_MESSAGES) as DatabaseSetting[])(
+    'database setting %s maps to its fixed message',
+    (setting) => {
+      expect(describeStartupError(new DatabaseConfigError(setting))).toBe(
+        `Invalid configuration: ${DATABASE_CONFIG_ERROR_MESSAGES[setting]}`,
+      );
+    },
+  );
+
+  it.each(Object.keys(AUTH_CONFIG_ERROR_MESSAGES) as AuthSetting[])(
+    'authentication setting %s maps to its fixed message',
+    (setting) => {
+      expect(describeStartupError(new AuthConfigError(setting))).toBe(
+        `Invalid configuration: ${AUTH_CONFIG_ERROR_MESSAGES[setting]}`,
+      );
+    },
+  );
+
+  it('ignores a tampered setting or message', () => {
+    const error = new AuthConfigError('LDAP_URL');
+    error.message = SENTINEL;
+    (error as { setting: string }).setting = SENTINEL;
+    expect(describeStartupError(error)).toBe(GENERIC_STARTUP_FAILURE);
   });
 });

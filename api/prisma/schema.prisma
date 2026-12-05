@@ -98,6 +98,7 @@ model User {
   accessRequests        AccessRequest[] @relation("RequestUser")
   decidedAccessRequests AccessRequest[] @relation("RequestDecider")
   auditEvents           AuditLog[]
+  outboxEvents          AuditOutbox[]
 
   @@index([username])
   @@index([mfaActivationIssuedBy])
@@ -272,4 +273,22 @@ model AuditLog {
   @@index([ts])
   @@index([actorId])
   @@map("audit_log")
+}
+
+/// Confirmed authentication failures waiting for (or kept after) delivery
+/// to the audit hash chain. Runtime: column INSERT only; see migration
+/// 20261206120000_audit_outbox for the checks, triggers and functions.
+model AuditOutbox {
+  eventId     String    @id @map("event_id") @db.Uuid
+  createdAt   DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  action      String
+  reason      String
+  actorId     String    @map("actor_id") @db.Uuid
+  target      String
+  details     Json      @default("{}") @db.JsonB
+  deliveredAt DateTime? @map("delivered_at") @db.Timestamptz(6)
+
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("audit_outbox")
 }
