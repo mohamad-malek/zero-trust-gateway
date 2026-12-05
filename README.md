@@ -2,7 +2,7 @@
 
 A security-focused Linux administrative access gateway for identity verification, role-based authorization, temporary SSH access and auditable sessions.
 
-**Status (3 December 2026):** Phase 1 operational laboratory baseline verified. Phase 2 application development has not started. The full Zero-Trust application and clean automated deployment are not yet complete.
+**Status (5 December 2026):** Phase 1 operational laboratory baseline verified. Application development has started: the API foundation (liveness endpoint, configuration validation, tests and API CI) is implemented and under review; it is not yet merged or verified in CI. The full Zero-Trust application and clean automated deployment are not yet complete.
 
 ## Project objectives
 
@@ -40,7 +40,7 @@ The Gateway-only network restriction and certificate-only target SSH policy are 
 | Automation | Ansible, Bash, Vagrant, GitHub Actions | Existing lab tested; fresh provisioning incomplete |
 | Identity | FreeIPA, LDAP, Kerberos, DNS | Infrastructure verified; app integration pending |
 | Database | PostgreSQL 16, Prisma | PostgreSQL TLS verified; Prisma schema pending |
-| Backend | NestJS, TypeScript, JWT, TOTP MFA | Planned |
+| Backend | NestJS 11, TypeScript, Node.js 24 LTS; JWT, TOTP MFA | API foundation implemented (under review); authentication planned |
 | Security | OpenSSH CA, nftables, firewalld, auditd, SELinux | Baseline verified; application-level controls pending |
 | Frontend | React, Vite | Planned |
 | CLI (`gw`) | Go + Cobra (reference primary choice); Node + Commander is an allowed alternative | Planned; final choice reviewed before CLI implementation |
@@ -82,6 +82,8 @@ For a per-host dry run, use `ansible-playbook ansible/playbooks/common.yml --lim
 ```text
 zt-gateway/
   .github/workflows/phase1-ansible.yml
+  .github/workflows/api-ci.yml
+  api/                  # NestJS REST API (see api/README.md)
   ansible.cfg
   ansible/
     inventory.ini
@@ -104,7 +106,7 @@ Application directories will be added as the relevant phases are implemented. Th
 | Phase | Scope | State |
 |---|---|---|
 | 1 | Infrastructure & Foundation | Operational baseline verified; automation gaps retained |
-| 2 | Core Access Flow | Next |
+| 2 | Core Access Flow | In progress: API foundation under review |
 | 3 | Recording & Auditing | Planned |
 | 4 | Dashboard | Planned |
 | 5 | Risk Engine & Remaining Features | Planned |
@@ -114,6 +116,7 @@ Application directories will be added as the relevant phases are implemented. Th
 
 ## Documentation
 
+- [API: commands, tests, security controls and limitations](api/README.md)
 - [Architecture decision records](docs/architecture-decisions.md)
 - [Lab network and IP plan](docs/ip-plan.md)
 - [Phase 1 status and limitations](docs/phase1-status.md)
