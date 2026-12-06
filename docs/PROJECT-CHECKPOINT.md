@@ -1,6 +1,6 @@
 # Project checkpoint — repository handoff
 
-**Date:** 2026-12-06. **Last verified infrastructure commit:** `57f930c`. **Current main:** `37d649d62b66ba92f7635bb0233f90855fbb9bd7` (merge of PR #5, Gate D SSH certificates and revocation; feature commit `41c1151`). **Verified Phase 2 progress:** 5/8 milestones = 62.5% (API foundation, database foundation, authentication, RBAC and access requests, SSH certificates and revocation). **Current work:** Gate E (gateway shell) on branch `feature/gateway-shell`, based on `37d649d`: implemented and locally tested, **not committed, not closed**. Phase 3 has not started. Nothing is deployed.
+**Date:** 2026-12-06. **Last verified infrastructure commit** `57f930c`. **Verified main baseline** `a1e93883e51ffcf7437428e649c6f6a84a40b06a` (PR #6, Gate E gateway shell). **Verified Phase 2 progress** 6/8 milestones (75%). **Current work** Gate F CLI on `feature/cli`, implemented and locally tested, pending owner review and CI. Phase 3 has not started. The Phase 2 application has not been deployed to the lab.
 
 **Gate A (database foundation) — CLOSED.** PR #2 merged at `e451047e943a77a0caa6c0939ba173410303d576` (feature commit `943e439`); main push CI for that SHA: API CI run 47561181013 and Phase 1 - Ansible CI run 47561180991 both successful.
 
@@ -86,7 +86,7 @@
     - the certificate text is not stored.
 - **Closure:** merged (above). Still open and unchanged: real `sshd` enforcement and the live CA, KRL and `sshd` deployment are **Gate G**; no SSH login has been tested.
 
-**Gate E (gateway shell) — implemented and locally tested, NOT committed, NOT closed.** Branch `feature/gateway-shell` (working tree, uncommitted), based on `37d649d`. Design: [ADR-018](architecture-decisions.md); usage and deployment prerequisites: `api/README.md` ("Gateway shell and sessions") and `gw-shell/README.md`.
+**Gate E (gateway shell) — CLOSED as a development milestone.** Feature commit `cd7b4a8`, merged through PR #6 at `a1e93883e51ffcf7437428e649c6f6a84a40b06a`. Both main push workflows passed on that SHA. Deployment and live enforcement remain Gate G work. [API CI run 47697585837](https://github.com/mohamad-malek/zero-trust-gateway/actions/runs/47697585837) · [Ansible CI run 47697585834](https://github.com/mohamad-malek/zero-trust-gateway/actions/runs/47697585834) · [ADR-018](architecture-decisions.md) · [Gateway shell setup](../gw-shell/README.md)
 
 - **Scope:** forced command `gw-shell` in two stages (front stage as the user, session stage as service account `gwshell` through a one-command `sudo` rule); `POST /internal/grants/check` and `POST /internal/sessions/:id/end` (loopback peer plus a service token whose SHA-256 digest is the only thing the API stores); atomic one-session-per-certificate claim under a certificate row lock; a distinct second-hop certificate (`hop2:<user>`, key ID = session UUID, `source-address`, `permit-pty`, at most 120 s) signed through the existing CA agent for a throw-away Ed25519 key; `ssh -tt` with strict host keys, no forwarding, no `ProxyJump`; relay with deadline, signals, cleanup and `session.started` / `session.denied` / `session.ended` audit events. No migration, grant or dependency was added. No session recording, command auditing, risk scoring, dashboard or CLI.
 - **Owner decisions (2026-12-06):** the four MVP design decisions were accepted, subject to the final verification below: principal `hop2:<user>` with per-user target accounts; service account `gwshell` with the sudo rule; the token-digest scheme; one session per certificate.
@@ -107,7 +107,10 @@
 - **Limitations (accepted for the MVP, listed in ADR-018):**
   - **No `sshd`, `sudo` or real second connection was available:** SSH login, the `SSH_USER_AUTH` format and path, sudo `env_keep` and `use_pty`, host-key mismatch rejection (checked only at configuration level with `ssh -G`), target-side `source-address` enforcement and the real orphan behaviour are untested. The relay was tested with fake `ssh` scripts.
   - Revoking a certificate does not end an open session. A `SIGKILL` of the session stage leaves a `LIVE` row and a key on disk (no reaper); the open connection ends at the deadline plus 5 s, not at once. A certificate opens one session. No terminal resize on the second hop.
-- **Not done:** owner review of the final verification, commit, push, CI and merge. **Not deployed.**
+**Gate F (CLI) — IMPLEMENTED, pending review.** The owner approved Node.js 24, TypeScript and Commander. `gw login` uses the existing LDAP/TOTP API and saves an origin-bound JWT with mode `0600`. `gw connect` resolves the authorized target, makes a fresh temporary Ed25519 key, submits one request, verifies the returned certificate against the key and request, then connects to the forced Gateway shell with strict host-key checking. The CLI preserves exit codes 0, 2, 3 and 4. [CLI setup and deferred commands](../cli/README.md)
+
+- Local verification on Node.js `24.23.0` and npm `11.21.3`. A clean `npm ci`, type check and build passed. `npm test` passed 31/31 with zero skips. Tests used a loopback HTTPS API fixture, a pseudo-terminal, temporary OpenSSH certificates and a simulated successful session. Real OpenSSH was exercised for local negotiation failure and signal cleanup. Both the production and full dependency audits reported zero vulnerabilities.
+- The CLI-only GitHub Actions workflow is ready for the branch or PR. Gate G still requires the workstation HTTPS endpoint and its CA, an independently trusted Gateway host key, and the live LDAP and two-hop SSH tests. Gate F changes are local and unstaged.
 
 **Step 75B (documentation only, committed as `ae7d326`):** The shared documentation set was applied with a backup outside the repository (`~/sna12-backups/step75b-docs-20261204-115617/`), then corrected after owner and ChatGPT review: the accidental character in the ADR file was removed, planned final ports from reference section 4.2 were added to the IP plan, the CLI technology was documented, and the remaining reference automation requirements were listed in [phase status](phase1-status.md). No infrastructure, VM, SSH, firewall or database change was made. Private reference material is kept outside Git at `~/sna12-project-reference/`.
 
@@ -119,9 +122,9 @@
 - FreeIPA `idp.aegis.test`, realm `AEGIS.TEST`, PostgreSQL 16 on IDP; gateway-only TLS database access. Dedicated runtime role `sna12_app`, DB `sna12_gateway` owned by postgres; migration/DDL ownership not decided.
 - OpenSSH user CA on Gateway, separate FreeIPA X.509 CA for PostgreSQL; targets accept certificates only, and new target SSH connections must originate from Gateway. Ansible uses a short-lived certificate via Gateway; IDP has a separate management key path.
 - Current lab SSH, firewall, TLS reload and Ansible convergence verified. See [phase status](phase1-status.md) and [ADRs](architecture-decisions.md) for evidence and constraints.
-- Fresh Vagrant deployment, full initial bootstrap, change-path safety and recovery remain open. No progress percentage is asserted.
-- Not yet implemented and tracked: final port policy (reference section 4.2), target services, Ansible `gateway`/`target`/`workstation` roles, `site.yml`/`teardown.yml`, `Makefile` and Ansible Vault. Final CLI technology is open (reference primary: Go + Cobra; allowed alternative: Node + Commander).
-- API foundation (`api/`, Step 77, merged): NestJS 11.2.12 modular monolith on Node.js 24.23.0 ([ADR-013](architecture-decisions.md)), npm with an exact lockfile, loopback-only `127.0.0.1` binding, global prefix `/api/v1`, liveness endpoint `GET /api/v1/health`, and the API CI workflow `.github/workflows/api-ci.yml`. Gate A (database layer), Gate B (authentication) and Gate C (RBAC and access requests) are merged. Gate D (SSH certificates and revocation) is merged. Gate E (gateway shell) is implemented on its feature branch, not committed. Not deployed to the Gateway VM.
+- Fresh Vagrant deployment, full initial bootstrap, change-path safety and recovery remain open.
+- Outstanding infrastructure work includes the final port policy (reference section 4.2), target services, Ansible `gateway`/`target`/`workstation` roles, `site.yml`/`teardown.yml`, `Makefile` and Ansible Vault.
+- The merged API foundation uses NestJS 11.2.12 and Node.js 24.23.0, with a loopback-only `127.0.0.1` listener, global prefix `/api/v1` and liveness endpoint `GET /api/v1/health`. Gates A through E are merged. Gate F is pending owner review and CI. [ADR-013](architecture-decisions.md)
 
 ## Tracked requirements raised by Step 77
 
@@ -135,13 +138,13 @@
 
 ## Next actions
 
-1. Gate E: owner review of the final verification. If approved, the owner commits and pushes `feature/gateway-shell`, checks CI, then opens and merges the pull request. The CI results of the Gate D main push (`37d649d`) are still to be confirmed by the owner.
+1. Review Gate F and its local test evidence. After owner approval, commit and open a PR, then verify CLI CI on the agreed revision before closing the milestone.
 2. Gate G integration (before normal Gateway SSH is enabled):
+   - verify the workstation HTTPS API endpoint, trusted CA and Gateway host key, then exercise `gw login` and `gw connect db01 --reason "check slow queries"` on the approved lab setup;
    - deploy the CA custody, the Gateway `sshd` configuration and the initial KRL with an approved operation and recovery plan;
    - verify real `sshd` enforcement: certificate login, `force-command`, revoked certificates refused, lockdown refusing user certificates while maintenance access works, and the independent user-SSH isolation used during KRL recovery;
    - verify the gateway shell on the real stack (list in `gw-shell/README.md`): `SSH_USER_AUTH` provenance, the sudo restrictions and `env_keep`, direct-invocation refusal, scp/sftp/forwarding refusal, the real second hop (host-key mismatch refused, `source-address` enforced by the target, `hop2:<user>` mapping), and orphan ssh handling when the session or front stage is killed.
 3. Plan and approve applying migration 4 to `zt_dev`, then the lab IDP database change, with an operation and recovery plan.
 4. Live FreeIPA verification of the authentication prerequisites listed above.
-5. Remaining Phase 2 order: CLI (final CLI technology to be reviewed with the owner), end-to-end tests. Do not implement the risk engine or recording prematurely.
 
 The private cumulative `SNA-12-CHECKPOINT.md`, Technical Study Report, original reference and full implementation conversation contain more detail. This repository handoff is intentionally concise; do not publish private transcripts or secrets. Historical entries in the cumulative checkpoint are not current instructions. Update this file after verified milestones.
