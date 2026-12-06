@@ -26,6 +26,7 @@
     "test:db:auth": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-auth.json --runInBand",
     "test:db:access": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-access.json --runInBand",
     "test:db:certificates": "npm run build && node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-certificates.json --runInBand",
+    "test:db:sessions": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-sessions.json --runInBand",
     "prisma:validate": "CHECKPOINT_DISABLE=1 prisma validate",
     "prisma:generate": "CHECKPOINT_DISABLE=1 prisma generate",
     "db:migrate:deploy": "CHECKPOINT_DISABLE=1 prisma migrate deploy",

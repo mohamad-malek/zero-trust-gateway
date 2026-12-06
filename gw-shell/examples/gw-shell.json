@@ -1,0 +1,6 @@
+{
+  "apiPort": 3000,
+  "tokenFile": "/etc/gw/internal-token",
+  "knownHostsFile": "/etc/gw/known_hosts",
+  "runtimeDir": "/run/gw-shell"
+}

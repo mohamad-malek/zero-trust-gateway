@@ -1,6 +1,6 @@
 # Project checkpoint — repository handoff
 
-**Date:** 2026-12-06. **Last verified infrastructure commit:** `57f930c`. **Current main:** `2e9536c68d610ed830037767fc42b69a6d1527ae` (merge of PR #4, Gate C RBAC and access requests; feature commit `89b1d12`). **Verified Phase 2 progress:** 4/8 milestones = 50% (API foundation, database foundation, authentication, RBAC and access requests). **Current work:** Gate D (SSH certificates and revocation) on branch `feature/ssh-certificates-revocation`, based on `2e9536c`: implemented and locally tested, **not committed, not closed**. Phase 3 has not started. Nothing is deployed.
+**Date:** 2026-12-06. **Last verified infrastructure commit:** `57f930c`. **Current main:** `37d649d62b66ba92f7635bb0233f90855fbb9bd7` (merge of PR #5, Gate D SSH certificates and revocation; feature commit `41c1151`). **Verified Phase 2 progress:** 5/8 milestones = 62.5% (API foundation, database foundation, authentication, RBAC and access requests, SSH certificates and revocation). **Current work:** Gate E (gateway shell) on branch `feature/gateway-shell`, based on `37d649d`: implemented and locally tested, **not committed, not closed**. Phase 3 has not started. Nothing is deployed.
 
 **Gate A (database foundation) — CLOSED.** PR #2 merged at `e451047e943a77a0caa6c0939ba173410303d576` (feature commit `943e439`); main push CI for that SHA: API CI run 47561181013 and Phase 1 - Ansible CI run 47561180991 both successful.
 
@@ -25,7 +25,7 @@
 - **Next-gate prerequisite:** public-key binding for certificate issuance (validated OpenSSH key, fingerprint, single use, freshness, re-check of current authorization). An approved row alone must never authorize signing.
 - **Closure:** merged and CI green (above); the two availability findings remain accepted limitations (ADR-016).
 
-**Gate D (SSH certificates and revocation) — implemented, NOT committed, NOT closed.** Branch `feature/ssh-certificates-revocation` (working tree, uncommitted).
+**Gate D (SSH certificates and revocation) — CLOSED.** Feature commit `41c1151`; PR #5 merged at `37d649d62b66ba92f7635bb0233f90855fbb9bd7`. Verified in the repository on 2026-12-06: `main`, `origin/main` and the Gate E branch base are all `37d649d`, and `41c1151` is the second parent of that merge. **Not verified from this environment:** the GitHub CI results of the main push for `37d649d` (no GitHub access here); the owner should confirm them. The notes below are the pre-merge record (the evidence counts were taken before the merge).
 
 - **Scope:** optional Ed25519 `publicKey` on `POST /api/v1/access/requests`. For an `APPROVED` decision, a second transaction rechecks current data and then signs:
   - **Recheck** (one snapshot): account, grants, target, approval at most 60 s old, single use, principal.
@@ -37,6 +37,7 @@
   - **Recovery:** a manual stale-KRL procedure, `npm run krl:recover -- lockdown | reconcile`.
 
   No migration, grant or npm dependency was added. Details: ADR-017 and `api/README.md` ("SSH certificates and revocation", "KRL recovery").
+
 - **Owner design approvals (before implementation):** `ssh-agent` custody; inline issuance in the same `POST`; revocation by the owner or `senior`; `force-command` in the certificate.
 - **Independent reviews (Codex, 2026-12-06):**
   1. CHANGES REQUIRED, three findings, all fixed:
@@ -83,7 +84,30 @@
     - the KRL is not pruned;
     - no `source-address` restriction;
     - the certificate text is not stored.
-- **Not done:** independent approval, owner review, commit, push, CI and merge.
+- **Closure:** merged (above). Still open and unchanged: real `sshd` enforcement and the live CA, KRL and `sshd` deployment are **Gate G**; no SSH login has been tested.
+
+**Gate E (gateway shell) — implemented and locally tested, NOT committed, NOT closed.** Branch `feature/gateway-shell` (working tree, uncommitted), based on `37d649d`. Design: [ADR-018](architecture-decisions.md); usage and deployment prerequisites: `api/README.md` ("Gateway shell and sessions") and `gw-shell/README.md`.
+
+- **Scope:** forced command `gw-shell` in two stages (front stage as the user, session stage as service account `gwshell` through a one-command `sudo` rule); `POST /internal/grants/check` and `POST /internal/sessions/:id/end` (loopback peer plus a service token whose SHA-256 digest is the only thing the API stores); atomic one-session-per-certificate claim under a certificate row lock; a distinct second-hop certificate (`hop2:<user>`, key ID = session UUID, `source-address`, `permit-pty`, at most 120 s) signed through the existing CA agent for a throw-away Ed25519 key; `ssh -tt` with strict host keys, no forwarding, no `ProxyJump`; relay with deadline, signals, cleanup and `session.started` / `session.denied` / `session.ended` audit events. No migration, grant or dependency was added. No session recording, command auditing, risk scoring, dashboard or CLI.
+- **Owner decisions (2026-12-06):** the four MVP design decisions were accepted, subject to the final verification below: principal `hop2:<user>` with per-user target accounts; service account `gwshell` with the sudo rule; the token-digest scheme; one session per certificate.
+- **Final verification (2026-12-06, bounded):**
+  - **Identity and metadata:** the OS identity is `SUDO_USER` (set by sudo; `env_reset`, three kept variables). Forged `SSH_USER_AUTH` content or location is refused (path pattern, `O_NOFOLLOW`, owner, mode, one `publickey` line). Even a file the user writes can only hold a certificate the CA signed, whose principal, key ID, serial and key fingerprint match a database row owned by that same account, so it cannot name anyone else's certificate. Direct invocation of the session stage cannot reach the API: as the user it cannot read the token (owner `gwshell`, mode `0400`, checked on open); as root it is refused; without sudo there is no `SUDO_USER`. `sessionIdentity` is unit tested (root, Ansible principal, `hop2:` principal, bad uid, multi-line certificate).
+  - **Isolation:** the compiled session stage loads only the standard library and six repository files (traced with a require hook: no `@nestjs`, no `node_modules`; `ssh-keygen.js` contains the signing code but the stage only calls its key-generation helper and is given no agent socket); no `SSH_AUTH_SOCK`/`SSH_CA_*` reference in `gw-shell/` or `sessions/` outside the API-side signer; ssh runs with `IdentityAgent=none` and a clean environment. The API alone holds the CA agent socket.
+  - **Principal separation:** first-hop (`<user>`, `force-command`, 15 min), second-hop (`hop2:<user>`, `source-address`, no `force-command`) and the Ansible principal `sna12-test` cannot be signed or accepted under each other's profile (real OpenSSH tests, including a maintenance certificate and a second-hop certificate presented as first-hop).
+  - **Credential only after commit:** the second-hop certificate is signed inside the claim transaction but returned only after `COMMIT` is acknowledged. New real test: a deferred constraint trigger on `zt_test` makes PostgreSQL refuse the `COMMIT`; result `503`, no certificate in the body, no session row, no audit event, and the claim is not used up. The earlier lost-acknowledgement test (commit succeeded, answer lost) also withholds the certificate and uses the claim up.
+  - **Deadline and orphans (defect found and fixed):** the in-process deadline already stopped ssh (`SIGTERM`, then `SIGKILL`). But if the session stage itself died by `SIGKILL`, the ssh process kept running with no bound (certificate expiry does not end an established connection). Fix: ssh now runs under `/usr/bin/timeout` limited to the authorized duration plus 5 s, with `--kill-after`; stop requests go to `timeout`, and the final `SIGKILL` goes to its process group. New compiled-code test (`api/test/gw-shell-orphan.e2e-spec.ts`): the session stage is killed with `SIGKILL`, the fake ssh survives at that moment and is gone after the backstop; with the wrapper bypassed the test fails.
+  - **Mutation B hang explained:** removing the duplicate-claim check made 5 tests fail correctly; the run then did not exit because the failing end-to-end test left its fake ssh (`exec cat`) running and Jest waited for the open handle until the outer 300 s `timeout` killed it. A test-cleanup artefact on a failing path, not a product hang. Not changed.
+- **Evidence (local working tree, uncommitted, 2026-12-06, Node.js 24.23.0):**
+  - `typecheck`, `lint`, `format:check` exit 0;
+  - `npm test` 895/895 (52 suites);
+  - `npm run test:e2e` 157/157 (8 suites);
+  - `test:db` 166/166 (7), `test:db:auth` 121/121 (9), `test:db:access` 26/26 (1), `test:db:certificates` 28/28 (2), `test:db:sessions` 37/37 (1);
+  - `npm audit --omit=dev` 0 vulnerabilities;
+  - database suites ran only on the guarded disposable `zt_test`; `zt_dev` was not touched; temporary CAs only.
+- **Limitations (accepted for the MVP, listed in ADR-018):**
+  - **No `sshd`, `sudo` or real second connection was available:** SSH login, the `SSH_USER_AUTH` format and path, sudo `env_keep` and `use_pty`, host-key mismatch rejection (checked only at configuration level with `ssh -G`), target-side `source-address` enforcement and the real orphan behaviour are untested. The relay was tested with fake `ssh` scripts.
+  - Revoking a certificate does not end an open session. A `SIGKILL` of the session stage leaves a `LIVE` row and a key on disk (no reaper); the open connection ends at the deadline plus 5 s, not at once. A certificate opens one session. No terminal resize on the second hop.
+- **Not done:** owner review of the final verification, commit, push, CI and merge. **Not deployed.**
 
 **Step 75B (documentation only, committed as `ae7d326`):** The shared documentation set was applied with a backup outside the repository (`~/sna12-backups/step75b-docs-20261204-115617/`), then corrected after owner and ChatGPT review: the accidental character in the ADR file was removed, planned final ports from reference section 4.2 were added to the IP plan, the CLI technology was documented, and the remaining reference automation requirements were listed in [phase status](phase1-status.md). No infrastructure, VM, SSH, firewall or database change was made. Private reference material is kept outside Git at `~/sna12-project-reference/`.
 
@@ -97,7 +121,7 @@
 - Current lab SSH, firewall, TLS reload and Ansible convergence verified. See [phase status](phase1-status.md) and [ADRs](architecture-decisions.md) for evidence and constraints.
 - Fresh Vagrant deployment, full initial bootstrap, change-path safety and recovery remain open. No progress percentage is asserted.
 - Not yet implemented and tracked: final port policy (reference section 4.2), target services, Ansible `gateway`/`target`/`workstation` roles, `site.yml`/`teardown.yml`, `Makefile` and Ansible Vault. Final CLI technology is open (reference primary: Go + Cobra; allowed alternative: Node + Commander).
-- API foundation (`api/`, Step 77, merged): NestJS 11.2.12 modular monolith on Node.js 24.23.0 ([ADR-013](architecture-decisions.md)), npm with an exact lockfile, loopback-only `127.0.0.1` binding, global prefix `/api/v1`, liveness endpoint `GET /api/v1/health`, and the API CI workflow `.github/workflows/api-ci.yml`. Gate A (database layer), Gate B (authentication) and Gate C (RBAC and access requests) are merged. Gate D (SSH certificates and revocation) is implemented on its feature branch, not committed. Not deployed to the Gateway VM.
+- API foundation (`api/`, Step 77, merged): NestJS 11.2.12 modular monolith on Node.js 24.23.0 ([ADR-013](architecture-decisions.md)), npm with an exact lockfile, loopback-only `127.0.0.1` binding, global prefix `/api/v1`, liveness endpoint `GET /api/v1/health`, and the API CI workflow `.github/workflows/api-ci.yml`. Gate A (database layer), Gate B (authentication) and Gate C (RBAC and access requests) are merged. Gate D (SSH certificates and revocation) is merged. Gate E (gateway shell) is implemented on its feature branch, not committed. Not deployed to the Gateway VM.
 
 ## Tracked requirements raised by Step 77
 
@@ -111,12 +135,13 @@
 
 ## Next actions
 
-1. Gate D: owner review, then a targeted independent review of the stale-KRL recovery corrections. If approved, the owner commits and pushes `feature/ssh-certificates-revocation`, checks CI, then opens and merges the pull request.
+1. Gate E: owner review of the final verification. If approved, the owner commits and pushes `feature/gateway-shell`, checks CI, then opens and merges the pull request. The CI results of the Gate D main push (`37d649d`) are still to be confirmed by the owner.
 2. Gate G integration (before normal Gateway SSH is enabled):
    - deploy the CA custody, the Gateway `sshd` configuration and the initial KRL with an approved operation and recovery plan;
-   - verify real `sshd` enforcement: certificate login, `force-command`, revoked certificates refused, lockdown refusing user certificates while maintenance access works, and the independent user-SSH isolation used during KRL recovery.
+   - verify real `sshd` enforcement: certificate login, `force-command`, revoked certificates refused, lockdown refusing user certificates while maintenance access works, and the independent user-SSH isolation used during KRL recovery;
+   - verify the gateway shell on the real stack (list in `gw-shell/README.md`): `SSH_USER_AUTH` provenance, the sudo restrictions and `env_keep`, direct-invocation refusal, scp/sftp/forwarding refusal, the real second hop (host-key mismatch refused, `source-address` enforced by the target, `hop2:<user>` mapping), and orphan ssh handling when the session or front stage is killed.
 3. Plan and approve applying migration 4 to `zt_dev`, then the lab IDP database change, with an operation and recovery plan.
 4. Live FreeIPA verification of the authentication prerequisites listed above.
-5. Remaining Phase 2 order: simple gw-shell, CLI (final CLI technology to be reviewed with the owner), end-to-end tests. Do not implement the risk engine or recording prematurely.
+5. Remaining Phase 2 order: CLI (final CLI technology to be reviewed with the owner), end-to-end tests. Do not implement the risk engine or recording prematurely.
 
 The private cumulative `SNA-12-CHECKPOINT.md`, Technical Study Report, original reference and full implementation conversation contain more detail. This repository handoff is intentionally concise; do not publish private transcripts or secrets. Historical entries in the cumulative checkpoint are not current instructions. Update this file after verified milestones.

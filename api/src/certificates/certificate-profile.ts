@@ -47,6 +47,24 @@ export const EXPECTED_EXTENSIONS: readonly string[] = Object.freeze([
   'permit-pty',
 ]);
 
+/**
+ * What a certificate profile decides for ssh-keygen and for the verification
+ * of its result. The first-hop profile (client to Gateway, above) is the
+ * default; the second-hop profile (Gateway to target) lives in
+ * sessions/second-hop-profile.ts. The two never share principals, key ids,
+ * options or lifetimes.
+ */
+export interface SigningProfile {
+  /** ssh-keygen -O arguments, in order. */
+  readonly optionArgs: readonly string[];
+  /** Critical options the issued certificate must contain (wire order). */
+  readonly criticalOptions: readonly (readonly [string, string])[];
+  /** Extension names the issued certificate must contain (wire order). */
+  readonly extensions: readonly string[];
+  /** Whether this principal may be signed under this profile. */
+  readonly principalAllowed: (principal: string) => boolean;
+}
+
 /** Principals that application certificates must never carry. */
 export const RESERVED_PRINCIPALS: ReadonlySet<string> = new Set([
   'root',
@@ -121,3 +139,12 @@ export function certificateValidity(input: ValidityInput): Validity | null {
 export function epochSeconds(date: Date): bigint {
   return BigInt(Math.floor(date.getTime() / 1000));
 }
+
+/** The first-hop profile: client to Gateway, forced into the gateway shell. */
+export const FIRST_HOP_PROFILE: SigningProfile = Object.freeze({
+  optionArgs: CERTIFICATE_OPTION_ARGS,
+  criticalOptions: EXPECTED_CRITICAL_OPTIONS,
+  extensions: EXPECTED_EXTENSIONS,
+  principalAllowed: (principal: string): boolean =>
+    isAllowedPrincipal(principal),
+});

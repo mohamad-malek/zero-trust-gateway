@@ -1,0 +1,12 @@
+#!/bin/sh
+# SESSION stage (/opt/gw/libexec/gw-session). Started only by the front stage
+# through sudo, as the service account. Clean environment again; only the
+# values sudo keeps are passed on.
+exec /usr/bin/env -i \
+  PATH=/usr/bin:/bin \
+  SUDO_USER="${SUDO_USER-}" \
+  SUDO_UID="${SUDO_UID-}" \
+  GW_TARGET="${GW_TARGET-}" \
+  GW_USER_CERT="${GW_USER_CERT-}" \
+  TERM="${TERM-}" \
+  /usr/bin/node /opt/gw/lib/gw-shell/session-main.js

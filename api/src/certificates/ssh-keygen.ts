@@ -41,11 +41,9 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { CertificateConfig } from './certificate-config';
 import {
-  CERTIFICATE_OPTION_ARGS,
-  EXPECTED_CRITICAL_OPTIONS,
-  EXPECTED_EXTENSIONS,
-  isAllowedPrincipal,
+  FIRST_HOP_PROFILE,
   epochSeconds,
+  type SigningProfile,
   type Validity,
 } from './certificate-profile';
 import {
@@ -154,6 +152,8 @@ export interface SignRequest {
   readonly keyId: string;
   readonly principal: string;
   readonly validity: Validity;
+  /** Defaults to the first-hop profile (client to Gateway). */
+  readonly profile?: SigningProfile;
 }
 
 /**
@@ -165,11 +165,12 @@ export async function signCertificate(
   config: CertificateConfig,
   request: SignRequest,
 ): Promise<string> {
+  const profile = request.profile ?? FIRST_HOP_PROFILE;
   // Defence in depth: these are server-generated, but never let anything
   // that could look like a flag reach the argument list.
   if (
     !UUID.test(request.keyId) ||
-    !isAllowedPrincipal(request.principal) ||
+    !profile.principalAllowed(request.principal) ||
     request.serial <= 0n ||
     request.serial >= 1n << 63n
   ) {
@@ -198,7 +199,7 @@ export async function signCertificate(
       `0x${validAfter.toString(16)}:0x${validBefore.toString(16)}`,
       '-z',
       request.serial.toString(10),
-      ...CERTIFICATE_OPTION_ARGS.flatMap((option) => ['-O', option]),
+      ...profile.optionArgs.flatMap((option) => ['-O', option]),
       keyFile,
     ];
     const result = await runSshKeygen(
@@ -228,8 +229,8 @@ export async function signCertificate(
       principals: [request.principal],
       validAfter,
       validBefore,
-      criticalOptions: EXPECTED_CRITICAL_OPTIONS,
-      extensions: EXPECTED_EXTENSIONS,
+      criticalOptions: profile.criticalOptions,
+      extensions: profile.extensions,
     });
   });
 }
