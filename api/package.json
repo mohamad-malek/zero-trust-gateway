@@ -25,12 +25,14 @@
     "test:db": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db.json --runInBand",
     "test:db:auth": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-auth.json --runInBand",
     "test:db:access": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-access.json --runInBand",
+    "test:db:certificates": "npm run build && node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-certificates.json --runInBand",
     "prisma:validate": "CHECKPOINT_DISABLE=1 prisma validate",
     "prisma:generate": "CHECKPOINT_DISABLE=1 prisma generate",
     "db:migrate:deploy": "CHECKPOINT_DISABLE=1 prisma migrate deploy",
     "db:migrate:status": "CHECKPOINT_DISABLE=1 prisma migrate status",
     "db:seed": "node --enable-source-maps dist/database/seed-cli.js",
-    "audit:outbox": "node --enable-source-maps dist/database/audit-outbox-cli.js"
+    "audit:outbox": "node --enable-source-maps dist/database/audit-outbox-cli.js",
+    "krl:recover": "node --enable-source-maps dist/certificates/krl-recovery-cli.js"
   },
   "dependencies": {
     "@nestjs/common": "11.2.12",

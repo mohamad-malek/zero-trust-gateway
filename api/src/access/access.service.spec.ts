@@ -8,6 +8,57 @@ import type {
   ServerListing,
 } from './access.repository';
 import { AccessService } from './access.service';
+import type {
+  CertificateView,
+  CertificatesService,
+} from '../certificates/certificates.service';
+import {
+  parseEd25519PublicKey,
+  type SshPublicKey,
+} from '../certificates/ssh-public-key';
+
+const KEY = parseEd25519PublicKey(
+  `ssh-ed25519 ${Buffer.concat([
+    Buffer.from([0, 0, 0, 11]),
+    Buffer.from('ssh-ed25519'),
+    Buffer.from([0, 0, 0, 32]),
+    Buffer.alloc(32, 7),
+  ]).toString('base64')}`,
+);
+
+const CERT_VIEW: CertificateView = {
+  id: '44444444-4444-4444-8444-444444444444',
+  serial: '12345',
+  keyId: '33333333-3333-4333-8333-333333333333',
+  principals: ['alice'],
+  caFingerprint: `SHA256:${'A'.repeat(43)}`,
+  publicKeyFingerprint: KEY.fingerprint,
+  validFrom: '2026-12-06T11:59:30.000Z',
+  validUntil: '2026-12-06T12:14:30.000Z',
+  certificate: 'ssh-ed25519-cert-v01@openssh.com AAAA',
+};
+
+class FakeCertificates {
+  calls: string[] = [];
+  issued: [string, string, SshPublicKey][] = [];
+  refuseBeforeRecording: Error | null = null;
+
+  assertIssuable(): void {
+    this.calls.push('assertIssuable');
+    if (this.refuseBeforeRecording !== null) {
+      throw this.refuseBeforeRecording;
+    }
+  }
+  issueForRequest(
+    user: CurrentUser,
+    requestId: string,
+    key: SshPublicKey,
+  ): Promise<CertificateView> {
+    this.calls.push('issueForRequest');
+    this.issued.push([user.id, requestId, key]);
+    return Promise.resolve(CERT_VIEW);
+  }
+}
 
 const USER: CurrentUser = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -43,9 +94,11 @@ class FakeRepository {
   listing: ServerListing = { kind: 'listed', servers: [] };
   lookups: [string, string][] = [];
   found: AccessRequestRecord | null = RECORD;
+  order: string[] | undefined;
 
   decideAndRecord(input: NewAccessRequest): Promise<DecisionResult> {
     this.decisions.push(input);
+    this.order?.push('decideAndRecord');
     return Promise.resolve(this.decision);
   }
   listAuthorizedServers(): Promise<ServerListing> {
@@ -66,11 +119,76 @@ function status(error: unknown): number {
 
 describe('AccessService (unit, fake repository)', () => {
   let repository: FakeRepository;
+  let certificates: FakeCertificates;
   let service: AccessService;
 
   beforeEach(() => {
     repository = new FakeRepository();
-    service = new AccessService(repository as unknown as AccessRepository);
+    certificates = new FakeCertificates();
+    repository.order = certificates.calls;
+    service = new AccessService(
+      repository as unknown as AccessRepository,
+      certificates as unknown as CertificatesService,
+    );
+  });
+
+  describe('certificates (public key in the request)', () => {
+    const APPROVED: AccessRequestRecord = {
+      ...RECORD,
+      decision: 'APPROVED',
+      decisionReason: 'ssh_grant',
+      maxSessionMinutes: 15,
+    };
+
+    it('approved + key: checks issuability BEFORE recording, issues AFTER, for the recorded id', async () => {
+      repository.decision = { kind: 'recorded', record: APPROVED };
+      const created = await service.createRequest(
+        USER,
+        { serverId: SERVER, reason: 'r', publicKey: KEY },
+        '127.0.0.1',
+      );
+      expect(certificates.calls).toEqual([
+        'assertIssuable',
+        'decideAndRecord',
+        'issueForRequest',
+      ]);
+      expect(certificates.issued).toEqual([[USER.id, APPROVED.id, KEY]]);
+      expect(created.certificate).toEqual(CERT_VIEW);
+      expect(created.decision).toBe('APPROVED');
+    });
+
+    it('denied + key: nothing is issued, certificate is null', async () => {
+      const created = await service.createRequest(
+        USER,
+        { serverId: SERVER, reason: 'r', publicKey: KEY },
+        '127.0.0.1',
+      );
+      expect(certificates.calls).toEqual(['assertIssuable', 'decideAndRecord']);
+      expect(created.certificate).toBeNull();
+    });
+
+    it('approved without a key: nothing is issued, certificate is null (Gate C behaviour)', async () => {
+      repository.decision = { kind: 'recorded', record: APPROVED };
+      const created = await service.createRequest(
+        USER,
+        { serverId: SERVER, reason: 'r' },
+        '127.0.0.1',
+      );
+      expect(certificates.calls).toEqual(['decideAndRecord']);
+      expect(created.certificate).toBeNull();
+    });
+
+    it('issuance impossible (not configured / CA key): refused before anything is recorded', async () => {
+      certificates.refuseBeforeRecording = new Error('unavailable');
+      await expect(
+        service.createRequest(
+          USER,
+          { serverId: SERVER, reason: 'r', publicKey: KEY },
+          '127.0.0.1',
+        ),
+      ).rejects.toThrow('unavailable');
+      expect(repository.decisions).toEqual([]);
+    });
   });
 
   it('decides with the user id only; ids are server-generated and unique', async () => {

@@ -389,6 +389,23 @@ describe('RBAC and access requests HTTP (e2e, no database)', () => {
       });
     });
 
+    it('certificates not configured: a request WITH a public key is 503 and nothing is decided', async () => {
+      const blob = Buffer.concat([
+        Buffer.from([0, 0, 0, 11]),
+        Buffer.from('ssh-ed25519'),
+        Buffer.from([0, 0, 0, 32]),
+        Buffer.alloc(32, 9),
+      ]).toString('base64');
+      const response = await post({
+        serverId: SERVER,
+        reason: 'r',
+        publicKey: `ssh-ed25519 ${blob}`,
+      });
+      expect(response.status).toBe(503);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(access.decisions).toEqual([]);
+    });
+
     it('a DENIED decision is also 201 (HTTP success ≠ access granted)', async () => {
       access.result = {
         kind: 'recorded',

@@ -129,4 +129,43 @@ describe('access request body parsing (strict)', () => {
       expect(() => parseAccessRequestId(bad)).toThrow(BadRequestException);
     }
   });
+
+  describe('publicKey (optional)', () => {
+    const blob = Buffer.concat([
+      Buffer.from([0, 0, 0, 11]),
+      Buffer.from('ssh-ed25519'),
+      Buffer.from([0, 0, 0, 32]),
+      Buffer.alloc(32, 5),
+    ]).toString('base64');
+    const KEY = `ssh-ed25519 ${blob}`;
+
+    it('accepts a valid Ed25519 key and returns it parsed (comment dropped)', () => {
+      const parsed = parseCreateAccessRequest({
+        serverId: ID,
+        reason: 'r',
+        publicKey: `${KEY} alice@laptop`,
+      });
+      expect(parsed.publicKey?.line).toBe(KEY);
+      expect(parsed.publicKey?.fingerprint).toMatch(/^SHA256:/);
+    });
+
+    it.each([
+      ['null', null],
+      ['empty', ''],
+      ['number', 7],
+      ['RSA key', `ssh-rsa ${blob}`],
+      ['certificate', `ssh-ed25519-cert-v01@openssh.com ${blob}`],
+      ['private key', '-----BEGIN OPENSSH PRIVATE KEY-----'],
+      ['line injection', `${KEY}\nssh-ed25519 ${blob}`],
+      ['oversized', `${KEY} ${'a'.repeat(300)}`],
+    ])(
+      'rejects an invalid publicKey (%s) with the fixed 400',
+      (_l, publicKey) => rejects({ serverId: ID, reason: 'r', publicKey }),
+    );
+
+    it('still refuses any other extra key', () => {
+      rejects({ serverId: ID, reason: 'r', publicKey: KEY, principal: 'root' });
+      rejects({ serverId: ID, reason: 'r', certificate: KEY });
+    });
+  });
 });

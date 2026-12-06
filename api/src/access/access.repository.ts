@@ -208,7 +208,7 @@ function toRecord(row: RequestRow): AccessRequestRecord {
 }
 
 /** Account usable at time t.now (requires the DECISION_TIME CTE named t). */
-const ACCOUNT_ELIGIBLE = Prisma.sql`
+export const ACCOUNT_ELIGIBLE = Prisma.sql`
   u.status = 'ACTIVE' AND u.mfa_enabled
   AND (u.locked_until IS NULL OR u.locked_until <= t.now)`;
 
@@ -219,7 +219,7 @@ const ACCOUNT_ELIGIBLE = Prisma.sql`
  * implicit transaction. No lock is waited for before the facts statement,
  * so this time is at most a few statements old.
  */
-const DECISION_TIME = Prisma.sql`t AS MATERIALIZED (SELECT transaction_timestamp() AS now)`;
+export const DECISION_TIME = Prisma.sql`t AS MATERIALIZED (SELECT transaction_timestamp() AS now)`;
 
 @Injectable()
 export class AccessRepository {

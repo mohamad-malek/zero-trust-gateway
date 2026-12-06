@@ -65,6 +65,20 @@ api/
 │   │   ├── mfa/                   # TOTP, AES-256-GCM secret envelope, enrollment
 │   │   ├── throttle/              # In-memory per-source attempt limit
 │   │   └── tokens/                # HS256 access and enrollment tokens
+│   ├── certificates/              # SSH user certificates and KRL revocation
+│   │   ├── certificates.module.ts # Also owns the shared request and write admission
+│   │   ├── certificates.controller.ts # POST /certificates/:id/revoke
+│   │   ├── certificates.service.ts # HTTP outcomes, response shapes
+│   │   ├── certificates.repository.ts # Issuance recheck + revocation transactions
+│   │   ├── certificate-config.ts  # SSH_CA_* / SSH_KRL_FILE validation (all-or-none)
+│   │   ├── certificate-profile.ts # Server-controlled principal, key id, serial, options, validity
+│   │   ├── ssh-public-key.ts      # Strict Ed25519 public key parsing
+│   │   ├── ssh-certificate.ts     # Decodes and verifies every issued certificate
+│   │   ├── ssh-keygen.ts          # Bounded ssh-keygen runs: sign (-U), KRL verify/merge, lockdown/reconcile under a flock lock
+│   │   ├── krl-recovery.ts        # Reconcile: committed and unknown-COMMIT serials, fail-closed rule
+│   │   ├── krl-recovery-cli.ts    # Operator command: npm run krl:recover -- lockdown | reconcile
+│   │   ├── ssh-certificate-authority.ts # CA operations; fail closed when not configured
+│   │   └── dto/                   # Strict revocation body and id parsing
 │   ├── common/
 │   │   ├── body-parser-errors.ts  # Generic responses for invalid request bodies
 │   │   ├── safe-console-logger.ts # Logger that withholds error details
@@ -112,6 +126,15 @@ Configuration comes from environment variables. It is validated **before** the a
 | `AUTH_MFA_KEY_ID`         | `1`     | 1–255. Written into every MFA secret envelope, so a later key rotation can tell keys apart.                                                |
 
 Generate a key with `openssl rand -base64 32`. Keep secrets out of Git and out of `.env.example`; the MFA encryption key must never be stored in PostgreSQL.
+
+**SSH certificates.** Optional as a group: the first three are set together or not at all (a partial set stops startup). With none of them, certificate issuance and revocation are **disabled and fail closed** (`503`). No setting holds a secret: the CA private key and its passphrase are never given to the API (see [SSH certificates and revocation](#ssh-certificates-and-revocation)).
+
+| Variable                 | Default               | Rule                                                                                                                  |
+| ------------------------ | --------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `SSH_CA_PUBLIC_KEY_FILE` | none                  | Absolute path of the CA **public** key; must be one Ed25519 OpenSSH public key.                                       |
+| `SSH_CA_AGENT_SOCKET`    | none                  | Absolute path (at most 100 bytes) of the dedicated ssh-agent socket that holds the unlocked CA key.                   |
+| `SSH_KRL_FILE`           | none                  | Absolute path of the KRL that the Gateway `sshd` reads (`RevokedKeys`). Must already exist; the API never creates it. |
+| `SSH_KEYGEN_PATH`        | `/usr/bin/ssh-keygen` | Absolute path of `ssh-keygen` (no `PATH` lookup).                                                                     |
 
 The API binds only to IPv4 loopback. In the planned deployment, a TLS reverse proxy (nginx on port 443) on the Gateway host forwards requests to it. That proxy is not part of this package.
 
@@ -276,7 +299,7 @@ The row and its audit event commit together or not at all, and the response is s
 
 **Write admission (connection pool protection).** Every decision transaction ends by appending to the audit chain, which takes one global lock, and while it waits it keeps a connection from the shared Prisma pool (10 connections). At most **4** decision transactions per process may be in progress at once (`AccessWriteAdmission`). The slot is taken **before** the transaction opens and released on every path (approved, denied, not recorded, rolled back, unknown `COMMIT`). A request over the limit is refused **at once** with the generic `503` and `Retry-After: 1`. There is no queue, so refused requests never wait and never hold a connection. Four writers leave at least 6 connections for the token guard, listings, lookups and authentication; more concurrent writers would not add throughput because the audit-chain lock serializes their last statement anyway. The limit is per process: several processes are bounded by the database's own connection limit, not by this counter.
 
-**Request admission for `POST /access/requests` (account lookup included).** The access token guard re-reads the account from the database before the controller runs, so the decision ceiling alone does not bound a burst of POSTs: each one would still take a pooled connection for its account lookup. POST therefore uses its own guard (`AccessRequestAdmissionGuard`), in this order:
+**Request admission for `POST /access/requests` and `POST /certificates/:id/revoke` (account lookup included).** Both write routes use the same guard and **one shared set of permits** (`AccessRequestAdmission`, provided once by `CertificatesModule`), so a mix of the two is bounded together. The access token guard re-reads the account from the database before the controller runs, so the decision ceiling alone does not bound a burst of POSTs: each one would still take a pooled connection for its account lookup. POST therefore uses its own guard (`AccessRequestAdmissionGuard`), in this order:
 
 1. the bearer token is checked **locally** (signature, issuer, audience, purpose, lifetime; no database). A missing or invalid token is `401` and takes no permit, so overload never hides an authentication failure;
 2. one **permit** is taken (`AccessRequestAdmission`, at most **4** per process, no queue). Over the limit: the generic `503` with `Retry-After: 1` at once, **before any database access**;
@@ -284,9 +307,7 @@ The row and its audit event commit together or not at all, and the response is s
 
 The permit covers the account lookup **and** the decision transaction. A POST holds at most one pooled connection at a time (the lookup returns its connection before the transaction asks for one), so POSTs use at most 4 of the 10 connections in both stages together, and at least 6 stay for other routes. The limit equals the decision ceiling, which is kept unchanged as a second bound: a POST that passes its lookup always finds a decision slot. The permit is released when the guard fails (`401`, `503`), and otherwise by the handler in `finally`, after its database work has settled (`201`, `400`, `404`, rollback, unknown `COMMIT`). If the client disconnects, the permit is **not** released while the lookup or the transaction is still running; only a permit with no database work in flight and no handler yet is released when the connection closes, and that handler then does no database work. Under overload, a valid token for an account that is no longer usable gets `503` rather than `401`, because the account is not read. `GET` routes and authentication routes are unchanged and not subject to this admission. The shared `AccessTokenGuard` was **not** modified.
 
-**An approval is a historical record, not a credential.** A role or grant revoked after the decision does not change the stored row. This feature issues **no certificate and opens no session**. Certificate issuance (a later feature) must decide again on current data at issuance time, and must bind the request to the client's SSH public key (see below); a stored `APPROVED` row alone must never be enough to sign a certificate.
-
-**Next-feature prerequisite: public-key binding.** The reference flow sends the client's temporary public key with the access request. This version does not accept a public key (the body allows only `serverId` and `reason`), so an approved row is not bound to any key. Before certificates are issued, the contract must add a validated OpenSSH public key (type and size allowlist, fingerprint stored with the certificate), and issuance must check: the request belongs to the caller, it is `APPROVED`, it has not been used, it is recent, the caller is still authorized now, and the key matches. That is a design decision for the certificate feature, not implemented here.
+**An approval is a historical record, not a credential.** A role or grant revoked after the decision does not change the stored row. The decision opens no session. A certificate is issued only in the same `POST`, for the public key sent with it, after a **second, fresh check** on current data (see [SSH certificates and revocation](#ssh-certificates-and-revocation)). There is no endpoint that signs for an existing request, so a stored `APPROVED` row is never enough to sign a certificate.
 
 **Source address.** The TCP peer address of the connection, normalised (IPv4-mapped IPv6 becomes IPv4) and validated as a single IPv4/IPv6 host before it is stored as `INET`. `X-Forwarded-For`, `X-Real-IP` and `Forwarded` are never read. An address that cannot be stored safely fails closed (`503`). When the planned TLS reverse proxy is added, every request will come from the proxy; recording the real client address then needs an explicit trusted-proxy setting.
 
@@ -313,11 +334,17 @@ All routes need `Authorization: Bearer <access token>`. The guard runs first, so
 
 Only enabled targets that a current role grants SSH to, sorted by host name. IP addresses and ports are not returned (targets are reached only through the gateway).
 
-**`POST /api/v1/access/requests`** with exactly:
+**`POST /api/v1/access/requests`** with exactly these fields (`publicKey` is optional):
 
 ```json
-{ "serverId": "<canonical lowercase UUID>", "reason": "check slow queries" }
+{
+  "serverId": "<canonical lowercase UUID>",
+  "reason": "check slow queries",
+  "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… [comment]"
+}
 ```
+
+`publicKey`: one OpenSSH **Ed25519** public key line, at most 256 characters, printable ASCII only. The base64 must decode to exactly one Ed25519 key. The optional comment may use only letters, digits and `@._+:-`; it is discarded. RSA, ECDSA, security-key and certificate types, private keys, several keys, line breaks and the CA's own key are refused with `400`, before anything is recorded.
 
 `reason`: 1–500 characters (trimmed; blank refused), one line of printable text: control characters, line/paragraph separators, bidirectional formatting characters and unpaired surrogates are refused. Any other field (user, roles, permissions, decision, method, duration, source address, risk values, ...) is refused with `400`. The reason is untrusted text: it is stored and returned to its owner, never logged and never copied into audit details.
 
@@ -341,27 +368,169 @@ Only enabled targets that a current role grants SSH to, sorted by host name. IP 
 }
 ```
 
-A denied request has `"decision": "DENIED"`, `"decisionReason": "no_ssh_grant"` or `"server_disabled"` and `"maxSessionMinutes": null`. `riskScore` and `factorScores` are SQL `NULL` (the risk engine is a later feature; no scores are invented). `certificate` is always `null`.
+A denied request has `"decision": "DENIED"`, `"decisionReason": "no_ssh_grant"` or `"server_disabled"` and `"maxSessionMinutes": null`. `riskScore` and `factorScores` are SQL `NULL` (the risk engine is a later feature; no scores are invented). `certificate` is `null` for a denied request and for a request without `publicKey`; for an approved request with a key it is the issued certificate (see [SSH certificates and revocation](#ssh-certificates-and-revocation)).
 
 **`GET /api/v1/access/requests/:id`** → `200` with the same fields except `certificate`, only for the caller's own request. Another user's request (including for `senior`) and a non-existent id give the identical `404`; the ownership check is part of the SQL query.
 
 **Errors** (fixed bodies, nothing submitted is echoed):
 
-| Status | Body `message`                       | When                                                                                                                                                       |
-| ------ | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400    | `Invalid request`                    | malformed JSON body, non-JSON content type, extra or missing field, malformed UUID or reason                                                               |
-| 401    | `Authentication required`            | missing, invalid, expired or enrollment token; account locked, temporarily locked, MFA off or gone (at the guard or at decision time)                      |
-| 404    | `Not found`                          | unknown `serverId`; request id that does not exist or belongs to someone else                                                                              |
-| 503    | `Authentication service unavailable` | the guard cannot read the account (database down)                                                                                                          |
-| 503    | `Service unavailable`                | decision, audit or lookup failure, inconsistent authorization data, unknown `COMMIT` outcome, request or decision capacity reached (with `Retry-After: 1`) |
+| Status | Body `message`                       | When                                                                                                                                                                                                                                                           |
+| ------ | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | `Invalid request`                    | malformed JSON body, non-JSON content type, extra or missing field, malformed UUID or reason                                                                                                                                                                   |
+| 401    | `Authentication required`            | missing, invalid, expired or enrollment token; account locked, temporarily locked, MFA off or gone (at the guard or at decision time)                                                                                                                          |
+| 403    | `Certificate not issued`             | approved, but the fresh issuance check refused (see the certificates section); the request stays recorded, without a certificate                                                                                                                               |
+| 404    | `Not found`                          | unknown `serverId`; request id that does not exist or belongs to someone else                                                                                                                                                                                  |
+| 503    | `Authentication service unavailable` | the guard cannot read the account (database down)                                                                                                                                                                                                              |
+| 503    | `Service unavailable`                | decision, audit or lookup failure, inconsistent authorization data, unknown `COMMIT` outcome, request or decision capacity reached (with `Retry-After: 1`); certificates not configured (request with `publicKey`), signing or certificate persistence failure |
 
 Every `503` logs a sanitized `ACCESS UNAVAILABLE` alert (error class and code only); a capacity refusal logs the fixed warning `ACCESS OVERLOADED` instead. In production, `SafeConsoleLogger` withholds error-level text, as for authentication, except the allowlisted `ACCESS DECISION OUTCOME UNKNOWN` event.
 
-**Stored row** (`access_requests`): server-generated `id`, `requested_at` and `decided_at` (both the transaction start, which is the decision's time cutoff), authenticated `user_id`, trusted `server_id`, validated `source_ip`, `decision`, `decision_method = RBAC`, server-generated `decision_reason`, `decided_by = NULL` (automated), `max_session_minutes` only when approved, `risk_score` and `factor_scores` SQL `NULL`. No `PENDING` rows, manual approvals, certificates or sessions are created.
+**Stored row** (`access_requests`): server-generated `id`, `requested_at` and `decided_at` (both the transaction start, which is the decision's time cutoff), authenticated `user_id`, trusted `server_id`, validated `source_ip`, `decision`, `decision_method = RBAC`, server-generated `decision_reason`, `decided_by = NULL` (automated), `max_session_minutes` only when approved, `risk_score` and `factor_scores` SQL `NULL`. No `PENDING` rows, manual approvals or sessions are created. The public key is not stored on this row; the certificate row stores its fingerprint.
 
 **Audit event** `access.request.decided`: actor = the user, target `access_request:<id>`, details `{requestId, serverId, hostname, decision, decisionMethod, decisionReason, maxSessionMinutes, source}`.
 
 **Limits.** Requests are not rate-limited per user yet (an authenticated user can create many recorded requests). Unknown-target probes are not audited (only `404`). No schema, migration or grant change was needed: the runtime role already has `SELECT, INSERT` on `access_requests` and `INSERT` on `audit_log`.
+
+## SSH certificates and revocation
+
+The API issues short-lived OpenSSH **user** certificates for the **client → Gateway** hop. The Gateway `sshd` trusts the CA and forces the gateway shell (`ForceCommand /opt/gw/bin/gw-shell`, reference section 11.1). The Gateway → target hop is separate: in the reference, `gw-shell` uses its own temporary key and certificate (`source-address=10.10.10.20`), which is a later feature. The existing Ansible maintenance principal `sna12-test` on the targets is not used by application certificates.
+
+**CA custody (approved design).** The SSH user CA private key stays **passphrase protected** and is never read by the API. On the Gateway, an operator starts a dedicated `ssh-agent` whose socket only the API service user can open, and unlocks the CA into it once with `ssh-add`. The API signs with `ssh-keygen -s <CA public key> -U` through that socket (`SSH_CA_AGENT_SOCKET`). KRLs need only the CA public key. Restarting the agent (or a reboot) means an operator must unlock the CA again; until then, issuance fails closed (`503`). Anyone who can open the agent socket can sign certificates, so the socket's directory and file must belong to the API service user (mode `0700`/`0600`). **Not deployed:** applying this to the live CA on the Gateway is a separate, approved operation. All tests use temporary test CAs only.
+
+**Issuance flow** (`POST /api/v1/access/requests` with `publicKey`):
+
+1. The body is validated, including the key (`400` for any bad key, nothing recorded). If certificates are not configured, `503` before anything is recorded.
+2. The RBAC decision is recorded exactly as before (its own transaction, unchanged). `DENIED` → `201` with `certificate: null`.
+3. `APPROVED` → a **second transaction** in the same HTTP call (`READ COMMITTED`, `lock_timeout` 3 s, never retried):
+   1. the request row is locked (`FOR NO KEY UPDATE`), owner-only;
+   2. one facts statement (one snapshot, time = transaction start): account `ACTIVE` + MFA + not temporarily locked, the username and whether it is unique, the target and the **current** SSH grants, and how many certificates the request already has;
+   3. refused (`403 Certificate not issued`) if: not `APPROVED`; decided more than **60 s** ago; a certificate already exists (**single use**); the RBAC policy no longer approves (role or grant removed, target disabled); the principal is not allowed; no validity time is left. An account that is no longer usable is `401`;
+   4. the certificate row is inserted (a serial collision fails here, before signing), the key is signed through the agent, the result is decoded and checked completely (below), and the `certificate.issued` audit event is appended **last**;
+   5. `COMMIT`. Only after `COMMIT` is acknowledged is the certificate returned. A signing, database or audit failure rolls everything back: `503`, no certificate row, no audit event, and the signed certificate never leaves the process. An unknown `COMMIT` outcome is never retried: `503`, the certificate is withheld, and the allowlisted event `CERTIFICATE ISSUANCE OUTCOME UNKNOWN` is logged with the request and user ids. If such a row did commit, an operator can revoke it.
+
+   If issuance is refused or fails, the request stays recorded as approved without a certificate, and it can never get one later. The client makes a new request.
+
+**Certificate profile** (all chosen by the server; the client chooses nothing):
+
+| Field     | Value                                                                                                                                                                                                |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Type      | user certificate, Ed25519 CA, Ed25519 subject key (exactly the submitted key)                                                                                                                        |
+| Key ID    | the access request UUID (reference: `-I <request-id>`); `gw-shell` will look up the grant with it                                                                                                    |
+| Principal | the account's username: lowercase POSIX login name (`^[a-z_][a-z0-9_.-]{0,31}$`), unique among accounts, never `root` or `sna12-test`                                                                |
+| Serial    | random 63-bit, never 0 (fits PostgreSQL `BIGINT`); unique per CA (database constraint)                                                                                                               |
+| Options   | `-O clear` (no port, agent or X11 forwarding, no user `rc`), then only `permit-pty`; critical option `force-command=/opt/gw/bin/gw-shell`                                                            |
+| Validity  | starts 30 s in the past (clock skew); the **whole window is at most 15 minutes** and never passes the current session limit or the approved request's own limit (`decided_at + max_session_minutes`) |
+
+**Verification of every issued certificate.** `ssh-keygen` output is not trusted. The certificate is decoded field by field (type, subject key, serial, user type, key ID, principals, validity, critical options, extensions, reserved field, signing CA), every value must equal what was requested, and the CA's Ed25519 signature is verified with Node.js `crypto`. Any difference → `503`, rolled back.
+
+**Subprocess rules.** `spawn()` with an argument array, no shell, an absolute executable path, stdin closed, a 5-second timeout (`SIGKILL`), output capped at 64 KiB. Every argument is a fixed flag or a server-generated, pattern-checked value. The client key reaches `ssh-keygen` only as a file holding the canonical validated key line. The child gets a minimal environment (`SSH_AUTH_SOCK`, `LC_ALL=C`, `TZ=UTC`, a fixed `PATH`), never the API's own secrets. Inputs and outputs use a private `mkdtemp` directory (`0700`, files `0600`, created exclusively), removed on every path. The CA public key given to `ssh-keygen` is written from the validated configuration. `ssh-keygen` messages are never logged or returned.
+
+**Response** (`certificate` field of the `201` body):
+
+```json
+{
+  "id": "4b1d…",
+  "serial": "5106791163370052357",
+  "keyId": "9a0e…",
+  "principals": ["alice"],
+  "caFingerprint": "SHA256:…",
+  "publicKeyFingerprint": "SHA256:…",
+  "validFrom": "2026-12-06T11:59:30.000Z",
+  "validUntil": "2026-12-06T12:14:30.000Z",
+  "certificate": "ssh-ed25519-cert-v01@openssh.com AAAA…"
+}
+```
+
+`serial` is a string (no JSON number precision loss). The client saves `certificate` as `<key>-cert.pub` next to its private key.
+
+**Stored row** (`certificates`, existing table, no migration): `request_id`, `ca_fingerprint`, `serial`, `key_id`, `public_key_fingerprint`, `principals`, `valid_from`, `valid_until`, `revoked = false`. The certificate text is not stored. **Audit event** `certificate.issued`: actor = the user, target `certificate:<id>`, details `{certificateId, requestId, serverId, caFingerprint, serial, keyId, publicKeyFingerprint, principals, validFrom, validUntil}`.
+
+**Revocation** — **`POST /api/v1/certificates/:id/revoke`** with exactly `{"reason": "user_request" | "key_compromise" | "access_withdrawn"}` → `200`:
+
+```json
+{
+  "certificateId": "4b1d…",
+  "serial": "5106791163370052357",
+  "caFingerprint": "SHA256:…",
+  "revoked": true,
+  "revokedAt": "2026-12-06T12:03:10.512Z",
+  "revocationReason": "key_compromise"
+}
+```
+
+Allowed for the certificate's **owner** or a **current holder of the `senior` role** (the reference gives session termination with certificate revocation to `senior`; the same role issues MFA activations). Both are checked again in the revocation transaction on current data; the guard's role list is not used. Anyone else gets the same `404` as for a missing certificate. The route uses the same request admission as `POST /access/requests` (one shared set of permits, see **Request admission**).
+
+**Commit first, then publish (never retried automatically).** The committed row (`revoked = true`) together with its `certificate.revoked` audit event is the **durable revocation intent**. The KRL is derived from it: it must list every revoked serial of the CA, and publication only ever **adds** entries, so an effective revocation is never undone.
+
+1. One transaction (`READ COMMITTED`, database work only): the certificate row is locked; one facts statement reads the actor's eligibility and role, the owner, CA, serial and state; `401` (actor no longer usable) or `404`; then `revoked = true`, `revoked_at` = transaction time, `revocation_reason` = the code; all revoked serials of this CA are read; the `certificate.revoked` audit event is appended last (details `{certificateId, requestId, ownerId, caFingerprint, serial, reason, revokedAt, byRevokerRole}`); `COMMIT`. If any statement fails, the audit included, everything rolls back **before the KRL is touched**: nothing is revoked anywhere and the answer is `503`.
+2. After `COMMIT`: the KRL is published with **all** revoked serials of this CA (below) → `200`. If publication fails, the revocation **stays committed**, the allowlisted operator event `CERTIFICATE REVOCATION KRL NOT PUBLISHED` (certificate and actor ids, error class only) is logged, and the answer is `503`. Until the KRL is repaired, `sshd` may still accept the certificate until it expires (at most 15 minutes).
+3. **Repeated revocation** of an already revoked certificate: no new row or audit event; the KRL is verified and **repaired** (every revoked serial of the CA is put back if missing), then `409 Certificate already revoked`, or `503` if the KRL cannot be verified or repaired. Repeating the request is the repair path after a failed publication, a stale (restored) KRL or an unknown `COMMIT`.
+4. **Unknown `COMMIT`** (statements done, acknowledgement lost): the serials are still published (fail safe: adding to the KRL only refuses the certificate), then the allowlisted event `CERTIFICATE REVOCATION OUTCOME UNKNOWN` is logged with `krl=listed` or `krl=not_listed`, and the answer is `503`. The operator reconciles the row by certificate id and repeats the revocation. If the transaction did not commit, the KRL entry stays (it is never removed) and a retry records the revocation.
+
+A certificate signed by a different CA cannot be revoked with this KRL: `503`.
+
+**KRL publication** (OpenSSH Key Revocation List, `ssh-keygen -k`). A database flag alone does not stop SSH; the KRL does. The certificate is identified by its signing CA and serial (`serial:` lines under that CA key). Every step runs while the API holds the **Gateway-local KRL lock**: an exclusive kernel `flock(2)` on `<SSH_KRL_FILE>.lock`. The API opens that file itself and `/usr/bin/flock --exclusive --wait 5 3` takes the lock on the inherited descriptor, so the lock belongs to the API process (not to a database connection) until the API closes it after the directory `fsync`. If the process dies, the kernel releases it and the unfinished publication dies with the process. Two writers therefore never interleave, and each reads the KRL that the previous one published, so a slow writer cannot overwrite (undo) a newer revocation. Waiting longer than 5 seconds fails closed (`503`).
+
+1. read the current KRL. It must exist and be a valid KRL: missing, unreadable or corrupt → fail closed. It is **never** replaced with a new or empty KRL;
+2. copy it to a new temporary file in the same directory and list it (`ssh-keygen -Q -l`). If every serial is already listed under this CA, nothing is written (the KRL and its directory are still `fsync`ed);
+3. otherwise `ssh-keygen -k -u -f <copy> -s <CA public key> <spec>` **merges** the missing serials into the copy, so every entry already in the KRL is kept, including entries added outside the API;
+4. `ssh-keygen -Q -l -f <copy>` lists the copy again; every serial must be listed, or nothing is published;
+5. `fsync`, atomic `rename` over the KRL, `fsync` of the directory. `sshd` sees either the old or the new file, never a partial one. A failed directory `fsync` is reported as a publication failure (not ignored); the repeated revocation verifies the KRL again.
+
+**Consuming the KRL (deployment, not done in this gate).** On the Gateway (reference section 11.1):
+
+```text
+# /etc/ssh/sshd_config.d/gw.conf (planned)
+TrustedUserCAKeys /etc/gw/ca/user_ca.pub
+RevokedKeys /etc/gw/ca/revoked_keys
+```
+
+`sshd` reads `RevokedKeys` at each authentication, so a published revocation applies to the **next** login without a reload. If the file is missing or unreadable, `sshd` refuses all public-key logins, so the initial (empty) KRL must be created at deployment: `ssh-keygen -k -f /etc/gw/ca/revoked_keys -s /etc/gw/ca/user_ca.pub /dev/null`. The API service user must be able to replace that file (it writes a temporary file in the same directory and renames it) and to create and open the lock file `<SSH_KRL_FILE>.lock` (mode `0600`, never removed). Only the API writes the KRL; an operator who must change it by hand takes the same lock (`flock <SSH_KRL_FILE>.lock …`). `/usr/bin/flock` (util-linux) is required on the Gateway. Copying the KRL to the targets is needed only for certificates that targets accept, which belongs with the gateway-to-target hop.
+
+**KRL recovery (manual procedure).** A stale KRL (for example an older copy restored from a backup or a system snapshot) can be missing revocations that were already acknowledged with `200`. Use the operator command `npm run krl:recover -- …` (compiled `dist/certificates/krl-recovery-cli.js`; settings `SSH_*` as for the API and, for `reconcile`, `DB_*`, from the environment or `ZT_ENV_FILE`). Both steps take the same KRL `flock` as the API. **The order is mandatory:**
+
+1. **Isolate user SSH access (required)**, before anything else, with a control that does **not** depend on the KRL. For example, a temporary rule that allows Gateway TCP/22 only from the maintenance source; the exact control is part of the approved operation and recovery plan. Keep maintenance access (the maintenance login or the VM console) available. This isolation stays in place **throughout** recovery, including when any step, `fsync` or put-back fails. It is lifted only in step 7.
+2. **Stop the API service (required).** No certificate is issued or revoked during recovery.
+3. **Disable user certificate authentication (required), BEFORE any stale KRL is restored:** `npm run krl:recover -- lockdown [--base <trusted-krl>]`. It installs the base (default: the current KRL) with the **user CA public key itself listed as revoked**, so OpenSSH refuses **every** certificate of this CA. Every serial of this CA that the current KRL still lists is kept. Check that `ssh-keygen -Q -f <SSH_KRL_FILE> <CA public key>` reports `REVOKED`. **Never copy an older KRL over `SSH_KRL_FILE`.** The stale content enters only through `--base`, and it is installed already locked down, in one atomic rename. Use `--base` here only if the current KRL is missing or corrupt: lockdown of a corrupt file fails and changes nothing, and `sshd` already refuses all public-key logins in that state. If a whole-system restore has already put an older KRL in place, apply step 1 first, then run this step from the VM console or the maintenance login.
+4. **Maintenance access is preserved.** The lockdown entry names only the user CA key. Plain keys and other CAs are not affected:
+   - the Gateway maintenance login (`mohamad@gateway` with its own key) keeps working;
+   - the Ansible target hop keeps working, because its certificate is checked by the target `sshd`, which does not read this KRL.
+
+   Never copy a locked-down KRL to the targets.
+
+5. **Reconcile:** `npm run krl:recover -- reconcile --base <trusted-krl> [--include <krl>]… [--unknown-commit <certificate-id>]… [--unknown-commits-complete]`. It runs only while the lockdown is active. Under the lock it merges into a copy of the trusted base (which must not itself be locked down):
+   - every serial of this CA in the current (locked-down) KRL and in each `--include` KRL;
+   - every **committed** revocation in the database;
+   - the certificates named by **`CERTIFICATE REVOCATION OUTCOME UNKNOWN`** events (`--unknown-commit`). After an unknown `COMMIT` the API publishes the serial even if the database rolled back, so that revocation may exist only in the lost KRL.
+
+   It verifies that every serial is listed, then installs in two steps:
+
+   1. The **complete KRL still locked down**: `fsync`, rename, directory `fsync`. If anything fails here, certificates stay refused.
+   2. The **complete KRL without the lock**: `fsync`, rename, directory `fsync`. Certificates are accepted again only when this last directory `fsync` has succeeded. If it fails after the rename, the complete locked-down KRL is **put back at once** and reconcile reports the failure, so certificate authentication stays disabled.
+
+   If even that put-back fails, the command says so: user SSH stays isolated (step 1); run lockdown, then reconcile again.
+
+6. **Fail closed.** Without `--unknown-commits-complete` (the operator's statement that every unknown-`COMMIT` event since the base KRL was written is supplied), reconcile is **refused** while any certificate of this CA that is neither revoked nor listed is still valid. It names the time at which they have all expired (at most 15 minutes after issuance); run it again after that time. Any refusal or failure leaves the lockdown and the user SSH isolation in place (unreadable, corrupt or locked-down base; unknown certificate id; database or `ssh-keygen` error; lock timeout; `fsync` failure).
+7. **Re-enable user SSH only after successful reconciliation and verification:**
+   1. reconcile reported success;
+   2. `ssh-keygen -Q -f <SSH_KRL_FILE> <CA public key>` reports `ok` (lockdown removed);
+   3. revoked certificates report `REVOKED`, for example the serials named in the recovery.
+
+   Then start the API again and lift the step 1 isolation. Re-add by hand any KRL entries made **outside** the API after the base was written; they are not in the database.
+
+Residual: between the last rename and its failed directory `fsync`, `sshd` can read the complete reconciled KRL for a moment before the locked-down one is put back. That KRL already lists every revocation. Because user SSH is isolated independently (step 1), users cannot connect during that moment. After a power loss during recovery, either complete file may be on disk: keep the isolation, run lockdown and reconcile again.
+
+Verified on `zt_test` with the real command (`test/db/certificates/krl-recovery.db-spec.ts`): the stale KRL lacked two acknowledged revocations and one KRL-only revocation. During lockdown all four certificates were refused and a maintenance key was not; reconcile was refused without the unknown-`COMMIT` id and succeeded with it; afterwards the three revoked certificates are `REVOKED` and an unrelated certificate is `ok`. These are `ssh-keygen -Q` checks; **real `sshd` enforcement must be verified at Gate G integration** before normal Gateway SSH is enabled.
+
+**What revocation does not do.** It does **not** end an SSH session that is already open: `sshd` checks certificates only when a connection authenticates. Ending live sessions is the later session-termination feature (`POST /sessions/:id/terminate`, which kills the `gw-shell` process and revokes the certificate). An unrevoked certificate also simply expires after at most 15 minutes.
+
+**Integration contracts for the next features.**
+
+- **CLI (`gw connect`):** create a new Ed25519 key pair per request, send the public key line as `publicKey`, save `certificate` as `<key>-cert.pub`, connect with `ssh -i <key> -o CertificateFile=<key>-cert.pub -t <username>@<gateway> <target>`. Exit codes per the reference.
+- **Gateway `sshd` and `gw-shell`:** trust only this CA, read the KRL above, map the login account to the principal (username), and run `gw-shell` (the certificate's `force-command` enforces the same command). `gw-shell` reads the key ID (= access request id) from the authenticated certificate (for example with `ExposeAuthInfo`) and asks the API whether the grant is still valid (`/internal/grants/check`, later feature) before opening the target connection.
+- **Sessions:** a later session row links `request_id` and `certificate_id` (existing composite foreign key).
+
+**Database rights.** No migration, grant or dependency was added: the runtime role already has `SELECT, INSERT, UPDATE` on `certificates` and `access_requests` (the row locks need `UPDATE`) and `INSERT` on `audit_log`. Advisory lock functions are available to every role.
 
 ## Security controls
 
@@ -384,7 +553,7 @@ Every `503` logs a sanitized `ACCESS UNAVAILABLE` alert (error class and code on
 - **Sanitised logging.** Every log call, including NestJS's own startup and request error logging, goes through `SafeConsoleLogger`:
   - Error and fatal entries print a fixed "Internal error (details withheld)" text with the logger context only.
   - Error messages, error objects and stack traces are dropped.
-  - One narrow exception: an error-level message that **exactly** matches an event in `src/common/safe-log-events.ts` is printed as given, but only when the call carries nothing else except a valid context name (no error object, no stack). Today the allowlist has one event, `ACCESS DECISION OUTCOME UNKNOWN` (fixed text, two UUIDs, an error class name, an optional code of at most 16 characters). Anything that differs, even by one character, is withheld. Fatal entries are always withheld. Existing authentication error logs (for example `FAILURE OUTCOME UNKNOWN`) are not on the list and remain withheld, unchanged.
+  - One narrow exception: an error-level message that **exactly** matches an event in `src/common/safe-log-events.ts` is printed as given, but only when the call carries nothing else except a valid context name (no error object, no stack). Today the allowlist has three events: `ACCESS DECISION OUTCOME UNKNOWN`, `CERTIFICATE ISSUANCE OUTCOME UNKNOWN` and `CERTIFICATE REVOCATION OUTCOME UNKNOWN` (each: fixed text, two UUIDs, an error class name, an optional code of at most 16 characters; at most 400 characters). Anything that differs, even by one character, is withheld. Fatal entries are always withheld. Existing authentication error logs (for example `FAILURE OUTCOME UNKNOWN`) are not on the list and remain withheld, unchanged.
   - Startup failures are reported by `describeStartupError()`. It prints only fixed text: an allowlisted configuration message, an allowlisted system error (`EADDRINUSE`, `EACCES`, `EADDRNOTAVAIL`), or a generic fallback.
 - **Graceful shutdown** on SIGTERM/SIGINT (`enableShutdownHooks`).
 - **No credentials in the code.** Authentication secrets come only from the environment and are never logged.
@@ -410,7 +579,7 @@ Every `503` logs a sanitized `ACCESS UNAVAILABLE` alert (error class and code on
     - the `npm start` command with a temporary `.env` file in a temporary working directory. Any existing local `.env` file is never read or changed.
   - `test/auth.e2e-spec.ts`: authentication routes without a database or directory: strict body validation, generic errors, `503` when LDAP or PostgreSQL is unreachable, token rejection (missing, malformed, tampered, wrong algorithm, issuer, audience, purpose, expired), the source throttle ignoring `X-Forwarded-For`, no secrets in logs, and startup refusal of `ldap://`, missing or weak keys.
   - `test/ldaps-tls.e2e-spec.ts`: the **real** `ldapts` client against local TLS listeners with a throwaway CA: a trusted certificate completes the handshake; an untrusted issuer, a wrong host name, a plain-TCP server, a silent server and a closed port all fail closed, and no LDAP data or password is sent to them. This is a transport test, not a FreeIPA test.
-  - `test/access-admission.e2e-spec.ts`: `POST /access/requests` admission without a database. The real application runs; only the guard's account lookup and the Prisma client are in-memory fakes that the test can hold open (test-only coordination, no production hook). Over the limit, valid requests get `503` with `Retry-After: 1` and never reach the account lookup; invalid or missing tokens stay `401`; `GET /servers` and `GET /me` still answer; permits are held through the decision transaction; every outcome (`201`, `400`, `401`, `404`, lookup failure `503`, rollback, unknown `COMMIT`) releases the permit; a client that disconnects during the account lookup or the decision transaction does not release the permit until that work has settled.
+  - `test/access-admission.e2e-spec.ts`: write-route admission without a database (`POST /access/requests` and, mixed with it, `POST /certificates/:id/revoke`: one shared set of permits, excess requests on either route refused before any account lookup, revoke permits released on every outcome). The real application runs; only the guard's account lookup and the Prisma client are in-memory fakes that the test can hold open (test-only coordination, no production hook). Over the limit, valid requests get `503` with `Retry-After: 1` and never reach the account lookup; invalid or missing tokens stay `401`; `GET /servers` and `GET /me` still answer; permits are held through the decision transaction; every outcome (`201`, `400`, `401`, `404`, lookup failure `503`, rollback, unknown `COMMIT`) releases the permit; a client that disconnects during the account lookup or the decision transaction does not release the permit until that work has settled.
   - `test/access.e2e-spec.ts`: RBAC and access-request routes without a database: every route refuses missing, malformed, expired, wrong-audience, tampered and enrollment tokens (`401`) and fails closed with a valid token while the database is down (`503`); with the account and access repositories replaced by in-memory fakes, strict body validation (including client-supplied user, roles, decision, duration, source address and risk fields), JSON-only bodies, `201` for both `APPROVED` and `DENIED`, forwarding headers ignored for the source address, `401`/`404`/`503` bodies, no-store headers, owner-scoped lookups, and no reason or token in the logs. These fakes do not test the SQL policy. A third part keeps the **real** `AccessRepository` and the production `SafeConsoleLogger` and replaces only the Prisma client: an unknown `COMMIT` gives the generic `503` after exactly one transaction attempt, and the emitted log (after filtering) contains the exact event with the server-generated request id and no reason, token or database text; with a write limit of 1 and one decision held open, a second decision gets `503` with `Retry-After: 1` without opening a transaction, `GET /servers` still answers `200`, and capacity returns after release.
   - E2E tests that start the application get synthetic settings (random keys, a throwaway CA, an unresolvable `.invalid` LDAP host, a closed database port) from `test/support/auth-test-env.ts`.
 - **Unit tests for authentication** (`src/auth/**/*.spec.ts`): configuration validation, the MFA envelope (round trip, tampering of each part, wrong key, wrong key id, wrong user), TOTP (RFC 6238 vectors, step boundaries, malformed codes), tokens, request parsing (including LDAP filter and DN characters), the LDAP session with a fake client (empty password, ambiguity, identity checks, unbind on every path), the throttle, the error filter and the login service decisions.
@@ -433,6 +602,9 @@ Every `503` logs a sanitized `ACCESS UNAVAILABLE` alert (error class and code on
   Mutation checks on the delivery function (without the row lock, or without the "already delivered" check) make these tests fail. The attempt lock itself (`attempt-lock.db-spec.ts`) is tested with independent pools, a killed process, a terminated session, the hold limit, the server idle timeout and pool exhaustion. With real row locks held by a separate transaction: issuer role removal, issuer `LOCKED` and issuer lockout during issuance and consumption; an activation code that expires while its request waits for a lock; concurrent cross-account operations without deadlock. Audit-append failures are real: a separate transaction holds the audit-chain lock, so the application's append times out and PostgreSQL rolls the transaction back (no token, code or secret is returned; nothing is weakened). A log-hygiene test captures all application output. They use the same guarded `zt_test` reset as `test:db`, in a separate Jest configuration because they add users to the shared fixture.
 
 - **Real-database RBAC and access-request tests** (`npm run test:db:access`, `test/db/access/`): the full HTTP application against `zt_test` (same guarded reset, separate Jest configuration). They cover every seed role on every target (`POST` and `GET /servers`), no roles, multiple roles with the minimum granting duration, a `can_ssh = false` row that neither denies nor shortens, disabled targets (including `senior`, and enable/disable toggling), grant revocation, deletion and duration changes, role removal after token issuance, a role removed and an account locked/MFA-disabled/temporarily locked **between the guard and the decision** (the stale guard role list is not trusted; an ineligible account gets `401` and nothing is recorded), locked/MFA-off accounts on every route, missing/tampered/expired/enrollment/unknown-user tokens, 30 decisions plus 10 listings (10 concurrent waves of 3 + 1, below the write limit) while the user's two granting roles are swapped atomically (every answer and row matches exactly one committed state), malformed and client-supplied fields (nothing recorded), forwarding-header spoofing (`source_ip` stays the peer), unknown targets (`404`, no row, no audit), stored row fields (SQL `NULL` risk data, `decided_by` `NULL`, `decided_at >= requested_at`, trimmed reason), exact audit events and chain validity, audit-chain contention rolling the decision back (`503`, no row, no audit, sanitized logs), **write admission under audit-lock contention** (the audit-chain lock is held; 12 concurrent decisions: 4 admitted and waiting, 8 refused at once with `503` and `Retry-After: 1`; meanwhile `GET /servers`, `GET /me` and a lookup answer in under 1.5 s; after release 4 rows, 4 audit events, valid chain), **account-lookup-stage pressure** (the audit-chain lock is held, two POSTs wait in their decision transactions and two are held in the account lookup by a test-only spy on `findCurrentUser`; 20 more valid POSTs are refused at once with `503` and `Retry-After: 1` and none reaches the account lookup; an invalid token is still `401`; `GET /servers`, `GET /me` and a lookup answer meanwhile; after release 4 rows, 4 audit events, valid chain, all permits free), a **deterministic lockout boundary** (the decision transaction is paused by the test after its first statement, a lockout ending 1 ms after the transaction start is committed and allowed to expire by the database clock before the facts snapshot: still `401`, nothing recorded; a lockout ending 1 ms before the start is approved), owner-only lookups (another user and `senior` get the same `404` as a random id), and no certificate or session rows. Mutation checks: ignoring `can_ssh` in the policy SQL, dropping the owner condition from the lookup, using `statement_timestamp()` or `clock_timestamp()` as the cutoff, removing the write admission limit (protected reads then took about 2.7 s, waiting for pooled connections, instead of a few milliseconds), or removing the POST request admission limit (extra POSTs then reach the account lookup) makes these tests fail. The lockout boundary for `GET /servers` cannot be paused the same way (its single statement runs in an implicit transaction with no step to intercept without a production test hook); it uses the same `transaction_timestamp()` cutoff, which the unit SQL test checks.
+
+- **Certificate unit tests** (`src/certificates/**/*.spec.ts`, part of `npm test`): strict Ed25519 key parsing (other key types, certificates, private keys, line injection, unsafe comments, oversized input, malformed blobs); the certificate verifier against certificates built and signed in process (each wrong field, extra principal, forwarding extensions, missing `force-command`, another CA, a bad signature, trailing bytes); the profile (principal rules, serial range, validity caps); configuration (all-or-none, paths, non-Ed25519 CA file, values never echoed); the repository with a fake Prisma and CA (statement order, every refusal, signing/audit failure, unknown `COMMIT` withholds the certificate and logs the allowlisted event; revocation commits before the KRL is published, an audit failure rolls back before the KRL is touched, a KRL failure after `COMMIT` keeps the revocation and logs `KRL NOT PUBLISHED`, a repeated revocation republishes all revoked serials, an unknown `COMMIT` still publishes and logs `krl=listed`/`krl=not_listed`); the service's HTTP mapping. `src/certificates/ssh-keygen.spec.ts` uses the **real** `ssh-keygen` and a **real** `ssh-agent` with a temporary passphrase-protected CA (`test/support/ssh-test-ca.ts`): `ssh-keygen -L` shows exactly the server profile and the submitted key's fingerprint; unsafe arguments are refused before running; an agent without the CA key, or no agent, fails; KRL queries (`ssh-keygen -Q`) report revoked serials and keep earlier ones; a missing, corrupt or empty KRL fails and is never replaced; a KRL that already lists every serial is not rewritten (same inode); a stale (restored) KRL is repaired; **two concurrent writers** wait while another process holds the KRL lock, change nothing meanwhile, and afterwards keep an entry that the lock holder added (no lost update); a writer that cannot get the lock in time fails closed; a failed directory `fsync` is reported (`ssh-keygen.fsync.spec.ts`); the child does not receive the API's environment; a hung process is killed at the timeout; output is capped; no temporary files remain. `src/certificates/krl-recovery.spec.ts`: the reconcile rules (committed and unknown-`COMMIT` serials, refusal while an unrevoked unlisted certificate is still valid, bad certificate ids) and, with real `ssh-keygen`, lockdown from a stale base keeping current serials, API publication during lockdown, reconcile refused unless locked down, failures leaving the lockdown byte for byte, and the shared lock. These need `/usr/bin/ssh-keygen`, `ssh-agent` and `ssh-add` (OpenSSH client).
+- **Real-database certificate tests** (`npm run test:db:certificates`, `test/db/certificates/`): the full HTTP application against `zt_test` (same guarded reset, separate Jest configuration) with real OpenSSH and a temporary agent-held CA. Issuance: the full flow (certificate bound to the submitted key, `ssh-keygen -L` profile, row and audit match); denied and disabled targets get no certificate; invalid keys and the CA key are `400` with nothing recorded; a signing failure is `503` with the approval recorded and no certificate row or issuance audit; an audit-lock timeout after signing rolls back and returns nothing; another user's request cannot be used; between approval and issuance a removed role, a disabled target, a locked/temporarily locked/MFA-off account, a stale approval, a duplicate or reserved username all refuse; a reduced grant shortens the validity; two concurrent issuances for one request give exactly one certificate. Revocation (checked with `ssh-keygen -Q`): the owner revokes (row, audit, KRL `REVOKED`, other certificates `ok`, second call `409`); another user gets the same `404` as a missing id; `senior` revokes another user's certificate and loses that right when the role is removed; earlier KRL entries, including one added outside the API, are kept; an audit failure (audit-chain lock held) rolls back before the KRL is touched; a corrupt KRL gives `503`, keeps the committed revocation and its audit event, is not replaced, logs `KRL NOT PUBLISHED`, and a repeated revocation repairs the KRL (`409`); a missing KRL gives `503` and no new KRL is created; a stale (restored) KRL is repaired by a repeated or any later revocation; unknown `COMMIT` (acknowledgement lost after a real commit, and after a real rollback): `503`, the KRL lists the serial, the event says `krl=listed`, a retry answers `409` or records the revocation; bad reason, id, content type and missing token. The audit chain stays valid. KRL recovery (`krl-recovery.db-spec.ts`, runs the **compiled** command, so this script builds first): the stale-KRL procedure described in **KRL recovery**, and a corrupt KRL locked down from a trusted backup. These are KRL query tests, **not SSH login tests**: no `sshd` runs.
 
 ## Database
 
@@ -596,3 +768,5 @@ ZT_ENV_FILE=~/.local/share/zt-gateway-dev/test.env npm run test:db   # resets zt
 - NestJS prints "Nest application successfully started" before the port is bound. Use the `Listening on ...` line as the ready signal.
 - `@nestjs/cli` and `nest-cli.json` are not used; `tsc` builds the app. The CLI 11.x adds about 200 packages and moderate advisories with no 11.x fix.
 - Not yet packaged for deployment (no systemd unit).
+- **SSH certificates are not deployed.** The live CA custody (dedicated agent, socket permissions, operator unlock after restart), the Gateway `sshd` configuration (`TrustedUserCAKeys`, `RevokedKeys`, `ForceCommand`, principals mapping) and the initial KRL are separate, approved operations. No SSH login with an issued certificate has been tested yet (no disposable `sshd` was available); revocation was checked with OpenSSH KRL queries.
+- **Certificate limits.** No `source-address` restriction on the client → Gateway certificate (the recorded source is the TCP peer, which becomes the reverse proxy once nginx is added). No per-user limit on how many approved requests (and certificates) a user can create. A refused or failed issuance leaves an approved request without a certificate and is not audited separately (only logged). Revocation does not end open sessions. The KRL keeps every revoked serial (it is not pruned after expiry). The certificate text is not stored, so a lost certificate cannot be re-downloaded (a new request is needed).

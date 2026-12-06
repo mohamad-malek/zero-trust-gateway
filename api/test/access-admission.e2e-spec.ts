@@ -1,5 +1,7 @@
 /**
- * POST /access/requests admission at the HTTP level, WITHOUT a database.
+ * Write-route admission at the HTTP level, WITHOUT a database:
+ * POST /access/requests and POST /certificates/:id/revoke share ONE set of
+ * per-process permits.
  *
  * The real AppModule, guards, controller, service and AccessRepository run;
  * only the guard's account lookup (AccountStateRepository) and the Prisma
@@ -13,7 +15,11 @@
  * other protected reads are not affected; the permit is released on every
  * path (201, 400, 401, 404, 503 lookup failure, rollback, unknown COMMIT)
  * and NOT while the account lookup or the decision transaction of a
- * cancelled request is still in flight.
+ * cancelled request is still in flight. Mixed routes: access and revoke
+ * POSTs draw from the same permits, and the excess of either is refused
+ * before any account lookup. (Certificates are not configured in this
+ * harness, so an ADMITTED revoke ends in the service's generic 503 without
+ * Retry-After, after its lookup; an overload refusal carries Retry-After.)
  */
 import { hkdfSync, randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
@@ -97,7 +103,7 @@ async function eventually(check: () => boolean): Promise<void> {
   expect(check()).toBe(true);
 }
 
-describe('POST /access/requests admission (e2e, fake account lookup and Prisma)', () => {
+describe('write-route admission (e2e, fake account lookup and Prisma)', () => {
   const WRITER: CurrentUser = {
     id: randomUUID(),
     username: 'writer',
@@ -110,6 +116,7 @@ describe('POST /access/requests admission (e2e, fake account lookup and Prisma)'
   };
   const READER: CurrentUser = { ...WRITER, id: randomUUID(), username: 'r' };
   const SERVER = randomUUID();
+  const CERTIFICATE = randomUUID();
 
   /** The access token guard's account lookup. */
   class FakeAccounts {
@@ -263,6 +270,20 @@ describe('POST /access/requests admission (e2e, fake account lookup and Prisma)'
       .send(body ?? { serverId: SERVER, reason: SENTINEL_REASON });
   }
 
+  function revokePost(token: string, id: string = CERTIFICATE): request.Test {
+    return request(baseUrl)
+      .post(`/api/v1/certificates/${id}/revoke`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ reason: 'user_request' });
+  }
+
+  function expectOverload(response: request.Response): void {
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual(ACCESS_503);
+    expect(response.headers['retry-after']).toBe('1');
+    expect(response.headers['cache-control']).toBe('no-store');
+  }
+
   const writerLookups = (): number =>
     accounts.calls.filter((id) => id === WRITER.id).length;
 
@@ -367,6 +388,102 @@ describe('POST /access/requests admission (e2e, fake account lookup and Prisma)'
     await lookups.until(2);
     lookups.open();
     expect((await Promise.all(both)).map((r) => r.status)).toEqual([201, 201]);
+  });
+
+  it('mixed routes: one access POST and one revoke POST hold the shared permits; excess requests on EITHER route are refused at once without an account lookup', async () => {
+    const lookups = new Gate();
+    accounts.hold = lookups;
+    const held = [
+      post(writer).then((r) => r),
+      revokePost(writer).then((r) => r),
+    ];
+    await lookups.until(2);
+    expect(admission.inFlight).toBe(2);
+
+    const refused = await Promise.all([
+      revokePost(writer),
+      post(writer),
+      revokePost(writer),
+    ]);
+    refused.forEach(expectOverload);
+    // The refused requests never reached the database account lookup.
+    expect(writerLookups()).toBe(2);
+
+    // Authentication failures on the revoke route stay 401 (no permit).
+    expect((await revokePost(invalid)).status).toBe(401);
+    expect(
+      (
+        await request(baseUrl).post(
+          `/api/v1/certificates/${CERTIFICATE}/revoke`,
+        )
+      ).status,
+    ).toBe(401);
+    expect(writerLookups()).toBe(2);
+
+    lookups.open();
+    const [access, revoke] = await Promise.all(held);
+    expect(access?.status).toBe(201);
+    // Admitted revoke: the service's own 503 (certificates not configured
+    // here), not an overload refusal.
+    expect(revoke?.status).toBe(503);
+    expect(revoke?.headers['retry-after']).toBeUndefined();
+    expect(writerLookups()).toBe(2);
+  });
+
+  it('mixed routes: two held revoke POSTs exhaust the permits for access requests too', async () => {
+    const lookups = new Gate();
+    accounts.hold = lookups;
+    const held = [
+      revokePost(writer).then((r) => r),
+      revokePost(writer).then((r) => r),
+    ];
+    await lookups.until(2);
+    expect(admission.inFlight).toBe(2);
+    expectOverload(await post(writer));
+    expect(writerLookups()).toBe(2);
+    expect(prisma.transactions).toBe(0);
+    lookups.open();
+    expect((await Promise.all(held)).map((r) => r.status)).toEqual([503, 503]);
+    // Capacity is back for the other route.
+    accounts.hold = undefined;
+    expect((await post(writer)).status).toBe(201);
+  });
+
+  it('the revoke route releases its permit on every outcome', async () => {
+    const outcomes: [string, () => request.Test, () => void, number][] = [
+      ['bad id', () => revokePost(writer, 'not-a-uuid'), () => undefined, 400],
+      [
+        'form body',
+        () =>
+          request(baseUrl)
+            .post(`/api/v1/certificates/${CERTIFICATE}/revoke`)
+            .set('Authorization', `Bearer ${writer}`)
+            .type('form')
+            .send('reason=user_request'),
+        () => undefined,
+        400,
+      ],
+      [
+        'account locked at the guard',
+        () => revokePost(writer),
+        () => (accounts.state = 'locked'),
+        401,
+      ],
+      [
+        'guard lookup failure',
+        () => revokePost(writer),
+        () => (accounts.state = 'down'),
+        503,
+      ],
+      ['not configured', () => revokePost(writer), () => undefined, 503],
+    ];
+    for (const [label, send, setup, status] of outcomes) {
+      accounts.state = 'ok';
+      setup();
+      const response = await send();
+      expect([label, response.status]).toEqual([label, status]);
+      expect([label, admission.inFlight]).toEqual([label, 0]);
+    }
   });
 
   /** Sends a POST on a raw socket and returns a function that aborts it. */

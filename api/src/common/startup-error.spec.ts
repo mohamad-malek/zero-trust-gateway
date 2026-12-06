@@ -1,4 +1,9 @@
 import {
+  CERTIFICATE_CONFIG_ERROR_MESSAGES,
+  CertificateConfigError,
+  type CertificateSetting,
+} from '../certificates/certificate-config';
+import {
   AUTH_CONFIG_ERROR_MESSAGES,
   AuthConfigError,
   type AuthSetting,
@@ -157,6 +162,14 @@ describe('describeStartupError: database and authentication settings', () => {
       );
     },
   );
+
+  it.each(
+    Object.keys(CERTIFICATE_CONFIG_ERROR_MESSAGES) as CertificateSetting[],
+  )('certificate setting %s maps to its fixed message', (setting) => {
+    expect(describeStartupError(new CertificateConfigError(setting))).toBe(
+      `Invalid configuration: ${CERTIFICATE_CONFIG_ERROR_MESSAGES[setting]}`,
+    );
+  });
 
   it('ignores a tampered setting or message', () => {
     const error = new AuthConfigError('LDAP_URL');
