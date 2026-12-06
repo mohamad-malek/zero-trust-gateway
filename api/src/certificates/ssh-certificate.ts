@@ -27,6 +27,7 @@ import { verify } from 'node:crypto';
 import {
   ed25519KeyObject,
   ED25519_KEY_TYPE,
+  parseEd25519PublicKey,
   readSshString,
   type SshPublicKey,
 } from './ssh-public-key';
@@ -236,4 +237,108 @@ export function verifyIssuedCertificate(
     throw new CertificateVerificationError('signature');
   }
   return `${ED25519_CERT_TYPE} ${encoded}`;
+}
+
+/** Every field of a user certificate whose CA signature has been verified. */
+export interface DecodedCertificate {
+  /** The certified (client) public key. */
+  readonly subject: SshPublicKey;
+  readonly serial: bigint;
+  readonly keyId: string;
+  readonly principals: readonly string[];
+  /** Seconds since the epoch (UTC). */
+  readonly validAfter: bigint;
+  readonly validBefore: bigint;
+  readonly criticalOptions: readonly (readonly [string, string])[];
+  readonly extensions: readonly string[];
+}
+
+/**
+ * Decodes a certificate line that someone presented to us (the gateway shell
+ * passes the one sshd authenticated) and checks that the configured CA
+ * signed it. Unlike verifyIssuedCertificate, nothing is known in advance:
+ * the caller compares the decoded fields with its own records. Only
+ * ssh-ed25519 user certificates signed by exactly `ca` are accepted.
+ * @throws CertificateVerificationError on any malformed or foreign input.
+ */
+export function decodeUserCertificate(
+  line: string,
+  ca: SshPublicKey,
+): DecodedCertificate {
+  if (typeof line !== 'string' || line.length > MAX_CERTIFICATE_LINE_LENGTH) {
+    throw new CertificateVerificationError('size');
+  }
+  const encoded = CERT_LINE_PATTERN.exec(line)?.[1];
+  if (encoded === undefined) {
+    throw new CertificateVerificationError('format');
+  }
+  const blob = Buffer.from(encoded, 'base64');
+  if (blob.toString('base64') !== encoded) {
+    throw new CertificateVerificationError('encoding');
+  }
+  const r = new Reader(blob);
+  if (r.string('type').toString('latin1') !== ED25519_CERT_TYPE) {
+    throw new CertificateVerificationError('type');
+  }
+  r.string('nonce');
+  const raw = r.string('public key');
+  if (raw.length !== 32) {
+    throw new CertificateVerificationError('public key');
+  }
+  const serial = r.uint64('serial');
+  if (r.uint32('certificate type') !== USER_CERT) {
+    throw new CertificateVerificationError('certificate type');
+  }
+  const keyId = r.string('key id').toString('utf8');
+  const principals = readStringList(r.string('principals'), 'principals');
+  const validAfter = r.uint64('valid after');
+  const validBefore = r.uint64('valid before');
+  const criticalOptions = readOptions(r.string('critical options'), 'options');
+  const extensionPairs = readOptions(r.string('extensions'), 'extensions');
+  if (extensionPairs.some(([, value]) => value !== '')) {
+    throw new CertificateVerificationError('extensions');
+  }
+  if (r.string('reserved').length !== 0) {
+    throw new CertificateVerificationError('reserved');
+  }
+  if (!r.string('signature key').equals(ca.blob)) {
+    throw new CertificateVerificationError('signing CA');
+  }
+  const signedLength = r.position;
+  const signature = new Reader(r.string('signature'));
+  if (!r.done) {
+    throw new CertificateVerificationError('trailing data');
+  }
+  if (signature.string('signature').toString('latin1') !== ED25519_KEY_TYPE) {
+    throw new CertificateVerificationError('signature type');
+  }
+  const sig = signature.string('signature');
+  if (!signature.done || sig.length !== 64) {
+    throw new CertificateVerificationError('signature');
+  }
+  if (
+    !verify(null, blob.subarray(0, signedLength), ed25519KeyObject(ca.raw), sig)
+  ) {
+    throw new CertificateVerificationError('signature');
+  }
+  // Rebuild the client's key blob (string "ssh-ed25519", string key).
+  const keyBlob = Buffer.concat([
+    Buffer.from([0, 0, 0, ED25519_KEY_TYPE.length]),
+    Buffer.from(ED25519_KEY_TYPE, 'latin1'),
+    Buffer.from([0, 0, 0, raw.length]),
+    raw,
+  ]);
+  const subject = parseEd25519PublicKey(
+    `${ED25519_KEY_TYPE} ${keyBlob.toString('base64')}`,
+  );
+  return {
+    subject,
+    serial,
+    keyId,
+    principals,
+    validAfter,
+    validBefore,
+    criticalOptions,
+    extensions: extensionPairs.map(([name]) => name),
+  };
 }

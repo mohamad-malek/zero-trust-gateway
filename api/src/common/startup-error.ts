@@ -7,6 +7,10 @@ import {
   CertificateConfigError,
 } from '../certificates/certificate-config';
 import {
+  SESSION_CONFIG_ERROR_MESSAGES,
+  SessionConfigError,
+} from '../sessions/session-config';
+import {
   CONFIG_ERROR_MESSAGES,
   ConfigValidationError,
 } from '../config/app-config';
@@ -41,7 +45,7 @@ function lookup(
  * Returns a safe, one-line description of a startup failure for the log.
  *
  * Only fixed text is returned: allowlisted configuration messages (API,
- * database, authentication and SSH certificate settings),
+ * database, authentication, SSH certificate and gateway session settings),
  * allowlisted system error codes, or a generic fallback. The error's own
  * name, message, code text, paths and stack are never copied into the
  * output, and hostile objects (throwing getters, proxies) cannot make
@@ -60,12 +64,15 @@ export function describeStartupError(error: unknown): string {
             ? lookup(AUTH_CONFIG_ERROR_MESSAGES, error.setting)
             : error instanceof CertificateConfigError
               ? lookup(CERTIFICATE_CONFIG_ERROR_MESSAGES, error.setting)
-              : undefined;
+              : error instanceof SessionConfigError
+                ? lookup(SESSION_CONFIG_ERROR_MESSAGES, error.setting)
+                : undefined;
     if (
       error instanceof ConfigValidationError ||
       error instanceof DatabaseConfigError ||
       error instanceof AuthConfigError ||
-      error instanceof CertificateConfigError
+      error instanceof CertificateConfigError ||
+      error instanceof SessionConfigError
     ) {
       return message !== undefined
         ? `Invalid configuration: ${message}`

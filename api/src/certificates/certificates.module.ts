@@ -37,6 +37,11 @@ import { SshCertificateAuthority } from './ssh-certificate-authority';
     CertificatesRepository,
     CertificatesService,
   ],
-  exports: [CertificatesService, AccessRequestAdmission, AccessWriteAdmission],
+  exports: [
+    CertificatesService,
+    AccessRequestAdmission,
+    AccessWriteAdmission,
+    SshCertificateAuthority,
+  ],
 })
 export class CertificatesModule {}

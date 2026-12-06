@@ -6,7 +6,8 @@
     "/node_modules/",
     "<rootDir>/test/db/auth/",
     "<rootDir>/test/db/access/",
-    "<rootDir>/test/db/certificates/"
+    "<rootDir>/test/db/certificates/",
+    "<rootDir>/test/db/sessions/"
   ],
   "transform": {
     "^.+\\.ts$": "ts-jest"

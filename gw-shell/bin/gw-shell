@@ -1,0 +1,10 @@
+#!/bin/sh
+# Forced command of every gateway user (/opt/gw/bin/gw-shell): FRONT stage.
+# Runs as the connecting user. Starts node with a clean environment, so the
+# user's environment (NODE_OPTIONS, LD_PRELOAD, ...) cannot change the code.
+exec /usr/bin/env -i \
+  PATH=/usr/bin:/bin \
+  SSH_ORIGINAL_COMMAND="${SSH_ORIGINAL_COMMAND-}" \
+  SSH_USER_AUTH="${SSH_USER_AUTH-}" \
+  TERM="${TERM-}" \
+  /usr/bin/node /opt/gw/lib/gw-shell/front.js

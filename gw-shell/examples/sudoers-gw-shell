@@ -1,0 +1,10 @@
+# EXAMPLE ONLY - not deployed. Gateway: /etc/sudoers.d/gw-shell (mode 0440).
+# Check with: visudo -cf /etc/sudoers.d/gw-shell
+#
+# Members of gw-users may run exactly the session stage, as the service
+# account, without a password and WITHOUT arguments (the empty "" forbids
+# them). Only these variables survive from the caller's environment.
+Defaults:%gw-users env_reset
+Defaults:%gw-users env_keep = "GW_TARGET GW_USER_CERT TERM"
+Defaults:%gw-users !lecture
+%gw-users ALL=(gwshell) NOPASSWD: /opt/gw/libexec/gw-session ""
