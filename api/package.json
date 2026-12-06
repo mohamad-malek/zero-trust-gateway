@@ -24,6 +24,7 @@
     "test:e2e": "npm run clean && npm run build && node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/jest-e2e.json --runInBand",
     "test:db": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db.json --runInBand",
     "test:db:auth": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-auth.json --runInBand",
+    "test:db:access": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/db/jest-db-access.json --runInBand",
     "prisma:validate": "CHECKPOINT_DISABLE=1 prisma validate",
     "prisma:generate": "CHECKPOINT_DISABLE=1 prisma generate",
     "db:migrate:deploy": "CHECKPOINT_DISABLE=1 prisma migrate deploy",

@@ -35,6 +35,18 @@ api/
 │   ├── main.ts                    # Entry point: safe logger, config validation, start, safe exit
 │   ├── bootstrap.ts               # Shared app setup used by main.ts and the E2E tests
 │   ├── app.module.ts              # Root module
+│   ├── access/                    # RBAC authorization and access requests
+│   │   ├── access.module.ts
+│   │   ├── access.controller.ts   # GET /servers, POST /access/requests, GET /access/requests/:id
+│   │   ├── access.service.ts      # Response shapes; uses the user id only
+│   │   ├── access.repository.ts   # One-snapshot policy SQL, decision + audit transaction
+│   │   ├── access-policy.ts       # Pure additive-RBAC decision function
+│   │   ├── access-errors.ts       # 400/401/404/503 mapping, no-store, sanitized alerts
+│   │   ├── access-write-admission.ts # Bounded, queue-free limit on decision transactions
+│   │   ├── access-request-admission.ts # POST permits: account lookup + decision, released on settle
+│   │   ├── access-request-admission.guard.ts # POST guard: local token check, permit, then the shared guard
+│   │   ├── source-address.ts      # TCP peer address only, validated for INET
+│   │   └── dto/                   # Strict request body and id parsing
 │   ├── auth/                      # Authentication feature module
 │   │   ├── auth.module.ts
 │   │   ├── auth-config.ts         # LDAP_* / AUTH_* validation (fail fast)
@@ -56,6 +68,7 @@ api/
 │   ├── common/
 │   │   ├── body-parser-errors.ts  # Generic responses for invalid request bodies
 │   │   ├── safe-console-logger.ts # Logger that withholds error details
+│   │   ├── safe-log-events.ts     # Exact allowlist of printable operator events
 │   │   └── startup-error.ts       # Allowlisted startup failure messages
 │   ├── config/
 │   │   └── app-config.ts          # PORT/HOST validation (pure function)
@@ -126,6 +139,7 @@ npm test                # Unit tests
 npm run test:e2e        # Clean build, then E2E tests
 npm run test:db         # Real-database tests (resets zt_test only; see Database)
 npm run test:db:auth    # Real-database authentication tests (resets zt_test only)
+npm run test:db:access  # Real-database RBAC and access-request tests (resets zt_test only)
 npm run test:cov        # Unit tests with coverage (written to coverage/, ignored by Git)
 npm run audit:outbox -- status   # Operator: pending audit events (see Audit outbox recovery)
 npm audit --omit=dev    # Production dependency audit
@@ -136,16 +150,19 @@ npm audit               # Full dependency audit
 
 ## Endpoint
 
-| Method | Path                           | Auth                          | Body (JSON)                              | Success response                                                          |
-| ------ | ------------------------------ | ----------------------------- | ---------------------------------------- | ------------------------------------------------------------------------- |
-| GET    | `/api/v1/health`               | none                          | none                                     | `200 {"status":"ok"}`                                                     |
-| POST   | `/api/v1/auth/login`           | none                          | `username`, `password`, `totp`           | `200 {accessToken, tokenType:"Bearer", expiresIn:1800, expiresAt}`        |
-| POST   | `/api/v1/auth/mfa/activations` | access token, role `senior`   | `userId`                                 | `201 {activationCode, expiresAt}`                                         |
-| POST   | `/api/v1/auth/mfa/enroll`      | none (activation code inside) | `username`, `password`, `activationCode` | `200 {secret, otpauthUri, qrCodeDataUrl, enrollmentToken, expiresIn:600}` |
-| POST   | `/api/v1/auth/mfa/verify`      | enrollment token              | `totp`                                   | `200 {mfaEnabled:true}`                                                   |
-| GET    | `/api/v1/me`                   | access token                  | none                                     | `200 {id, username, fullName, email, status, mfaEnabled, roles}`          |
+| Method | Path                           | Auth                          | Body (JSON)                              | Success response                                                                   |
+| ------ | ------------------------------ | ----------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------- |
+| GET    | `/api/v1/health`               | none                          | none                                     | `200 {"status":"ok"}`                                                              |
+| POST   | `/api/v1/auth/login`           | none                          | `username`, `password`, `totp`           | `200 {accessToken, tokenType:"Bearer", expiresIn:1800, expiresAt}`                 |
+| POST   | `/api/v1/auth/mfa/activations` | access token, role `senior`   | `userId`                                 | `201 {activationCode, expiresAt}`                                                  |
+| POST   | `/api/v1/auth/mfa/enroll`      | none (activation code inside) | `username`, `password`, `activationCode` | `200 {secret, otpauthUri, qrCodeDataUrl, enrollmentToken, expiresIn:600}`          |
+| POST   | `/api/v1/auth/mfa/verify`      | enrollment token              | `totp`                                   | `200 {mfaEnabled:true}`                                                            |
+| GET    | `/api/v1/me`                   | access token                  | none                                     | `200 {id, username, fullName, email, status, mfaEnabled, roles}`                   |
+| GET    | `/api/v1/servers`              | access token                  | none                                     | `200 {servers:[{id, hostname, description, environment, ssh, maxSessionMinutes}]}` |
+| POST   | `/api/v1/access/requests`      | access token                  | `serverId`, `reason`                     | `201` recorded RBAC decision (`decision` is `APPROVED` or `DENIED`)                |
+| GET    | `/api/v1/access/requests/:id`  | access token (owner only)     | none                                     | `200` the caller's own request                                                     |
 
-Every other path returns 404, including `/`, `/health` and `/api/v1`. Authentication bodies must be `application/json` with exactly the listed string fields. Authentication responses carry `Cache-Control: no-store`.
+Every other path returns 404, including `/`, `/health` and `/api/v1`. Authentication and access-request bodies must be `application/json` with exactly the listed string fields. Authentication and access responses carry `Cache-Control: no-store`. See [RBAC and access requests](#rbac-and-access-requests) for the exact contract.
 
 This is a **liveness** check: it only shows that the process is running and serving HTTP. It does **not** check PostgreSQL, LDAP, the SSH CA or any other dependency, and must not be used as a readiness signal. Dependency status reporting is planned.
 
@@ -222,6 +239,130 @@ Enabled MFA is never replaced through the API, and there is no public MFA reset.
 
 **Audit events** (in the existing hash chain): `auth.login.succeeded`, `auth.login.failed`, `mfa.activation.issued`, `mfa.activation.denied`, `mfa.enrollment.started`, `mfa.enrollment.completed`, `mfa.enrollment.failed`. Details contain a reason code, the source address and counters, never secrets. Successful events are written in the same transaction as the state change, so a rolled-back change records no success. Rejected attempts are written in their own transaction, so they are kept.
 
+## RBAC and access requests
+
+PostgreSQL is the authorization source of truth (FreeIPA is only the identity source). The seed's permission matrix (below) is **data**, not code: every decision reads the current rows.
+
+| Role       | SSH targets and maximum session minutes |
+| ---------- | --------------------------------------- |
+| `junior`   | `web01` 15                              |
+| `operator` | `web01` 30, `files01` 30                |
+| `dba`      | `db01` 30                               |
+| `senior`   | `web01` 60, `db01` 60, `files01` 60     |
+| `auditor`  | none                                    |
+
+File-transfer and sudo-request flags stay `false`; those features do not exist yet.
+
+**Policy (additive RBAC).** For one user and one target, at one database time:
+
+1. The account must exist, be `ACTIVE`, have MFA enabled and not be temporarily locked. Otherwise the caller is not authenticated any more: `401`, nothing recorded.
+2. The target id must be in the `servers` inventory. Otherwise `404`, nothing recorded.
+3. A disabled target is `DENIED` (`server_disabled`) for everyone, including `senior`.
+4. At least one **currently assigned** role must have a `role_permissions` row for the target with `can_ssh = true`. A missing row or `can_ssh = false` is the absence of a grant, never an overriding deny. Otherwise `DENIED` (`no_ssh_grant`).
+5. `APPROVED` (`ssh_grant`): `maxSessionMinutes` is the **minimum** `max_session_minutes` among the SSH-granting roles only.
+
+No role is special-cased. Inconsistent data (for example a grant without a valid 1–60 minute duration) is never guessed around: the request fails closed with `503`.
+
+**Freshness and consistency.** The access token guard checks the account on every request, but the roles it loads are **not** used for decisions. The decision re-reads account state, role memberships, grants and the target in **one SQL statement**, which has one snapshot and one database time. That time is `transaction_timestamp()`, the start of the current transaction, which always precedes the statement's snapshot. Lockout expiry is therefore judged at or before the moment the rows were read. Later clocks are not safe: `clock_timestamp()` advances during execution, and `statement_timestamp()` is reset when the extended-protocol Execute message arrives, after Bind has already taken a SELECT's snapshot. Either could combine a lockout that expired after the snapshot with a grant that was revoked while the account was still locked. A lockout that expires between the transaction start and the snapshot (only `set_config` runs before the facts statement) is conservatively still active. Authentication keeps `clock_timestamp()` because its decisions follow row-lock waits; this statement waits for no lock. That statement is the **linearization point**: a role, grant, account or target change committed before it is fully seen; one committed after it is ordered after the decision. Facts from different moments are never combined. `GET /servers` uses the same single-statement approach.
+
+**Transaction.** `READ COMMITTED`, `lock_timeout` 3 s (as for authentication):
+
+1. the facts statement (above);
+2. the pure policy function decides;
+3. `INSERT` into `access_requests`;
+4. `INSERT` of the `access.request.decided` audit event (last statement; it takes the audit-chain lock, the only lock this transaction can wait for).
+
+The row and its audit event commit together or not at all, and the response is sent only after `COMMIT` is acknowledged. No row locks are taken; the foreign-key checks take `KEY SHARE` on the user and server rows, which does not conflict with authentication's `FOR NO KEY UPDATE`. The established lock order (users rows, issuer role row, audit-chain lock last) is kept. If an error arrives after all statements succeeded, the `COMMIT` outcome is **unknown**: it is never retried, the response is `503`, and `ACCESS DECISION OUTCOME UNKNOWN` is logged with the server-generated request id. An operator can reconcile it: a committed decision has an `access_requests` row with that id and an audit entry whose `details.requestId` is the same. This line is an **allowlisted safe event** (`src/common/safe-log-events.ts`), so the production logger prints it (see **Sanitised logging**); it contains only fixed text, the request and user UUIDs, the error class name and an optional short code. An error before that point is a definite rollback (`ACCESS DECISION NOT RECORDED`, withheld in production like other error text).
+
+**Write admission (connection pool protection).** Every decision transaction ends by appending to the audit chain, which takes one global lock, and while it waits it keeps a connection from the shared Prisma pool (10 connections). At most **4** decision transactions per process may be in progress at once (`AccessWriteAdmission`). The slot is taken **before** the transaction opens and released on every path (approved, denied, not recorded, rolled back, unknown `COMMIT`). A request over the limit is refused **at once** with the generic `503` and `Retry-After: 1`. There is no queue, so refused requests never wait and never hold a connection. Four writers leave at least 6 connections for the token guard, listings, lookups and authentication; more concurrent writers would not add throughput because the audit-chain lock serializes their last statement anyway. The limit is per process: several processes are bounded by the database's own connection limit, not by this counter.
+
+**Request admission for `POST /access/requests` (account lookup included).** The access token guard re-reads the account from the database before the controller runs, so the decision ceiling alone does not bound a burst of POSTs: each one would still take a pooled connection for its account lookup. POST therefore uses its own guard (`AccessRequestAdmissionGuard`), in this order:
+
+1. the bearer token is checked **locally** (signature, issuer, audience, purpose, lifetime; no database). A missing or invalid token is `401` and takes no permit, so overload never hides an authentication failure;
+2. one **permit** is taken (`AccessRequestAdmission`, at most **4** per process, no queue). Over the limit: the generic `503` with `Retry-After: 1` at once, **before any database access**;
+3. the shared, unchanged `AccessTokenGuard` runs: it re-reads the current account state and roles from the database. Token claims never replace this check.
+
+The permit covers the account lookup **and** the decision transaction. A POST holds at most one pooled connection at a time (the lookup returns its connection before the transaction asks for one), so POSTs use at most 4 of the 10 connections in both stages together, and at least 6 stay for other routes. The limit equals the decision ceiling, which is kept unchanged as a second bound: a POST that passes its lookup always finds a decision slot. The permit is released when the guard fails (`401`, `503`), and otherwise by the handler in `finally`, after its database work has settled (`201`, `400`, `404`, rollback, unknown `COMMIT`). If the client disconnects, the permit is **not** released while the lookup or the transaction is still running; only a permit with no database work in flight and no handler yet is released when the connection closes, and that handler then does no database work. Under overload, a valid token for an account that is no longer usable gets `503` rather than `401`, because the account is not read. `GET` routes and authentication routes are unchanged and not subject to this admission. The shared `AccessTokenGuard` was **not** modified.
+
+**An approval is a historical record, not a credential.** A role or grant revoked after the decision does not change the stored row. This feature issues **no certificate and opens no session**. Certificate issuance (a later feature) must decide again on current data at issuance time, and must bind the request to the client's SSH public key (see below); a stored `APPROVED` row alone must never be enough to sign a certificate.
+
+**Next-feature prerequisite: public-key binding.** The reference flow sends the client's temporary public key with the access request. This version does not accept a public key (the body allows only `serverId` and `reason`), so an approved row is not bound to any key. Before certificates are issued, the contract must add a validated OpenSSH public key (type and size allowlist, fingerprint stored with the certificate), and issuance must check: the request belongs to the caller, it is `APPROVED`, it has not been used, it is recent, the caller is still authorized now, and the key matches. That is a design decision for the certificate feature, not implemented here.
+
+**Source address.** The TCP peer address of the connection, normalised (IPv4-mapped IPv6 becomes IPv4) and validated as a single IPv4/IPv6 host before it is stored as `INET`. `X-Forwarded-For`, `X-Real-IP` and `Forwarded` are never read. An address that cannot be stored safely fails closed (`503`). When the planned TLS reverse proxy is added, every request will come from the proxy; recording the real client address then needs an explicit trusted-proxy setting.
+
+### API contract
+
+All routes need `Authorization: Bearer <access token>`. The guard runs first, so any request without a valid access token is `401` whatever its body. Responses carry `Cache-Control: no-store`.
+
+**`GET /api/v1/servers`** → `200`:
+
+```json
+{
+  "servers": [
+    {
+      "id": "6f1c…",
+      "hostname": "web01",
+      "description": "Lab web server",
+      "environment": "LAB",
+      "ssh": true,
+      "maxSessionMinutes": 15
+    }
+  ]
+}
+```
+
+Only enabled targets that a current role grants SSH to, sorted by host name. IP addresses and ports are not returned (targets are reached only through the gateway).
+
+**`POST /api/v1/access/requests`** with exactly:
+
+```json
+{ "serverId": "<canonical lowercase UUID>", "reason": "check slow queries" }
+```
+
+`reason`: 1–500 characters (trimmed; blank refused), one line of printable text: control characters, line/paragraph separators, bidirectional formatting characters and unpaired surrogates are refused. Any other field (user, roles, permissions, decision, method, duration, source address, risk values, ...) is refused with `400`. The reason is untrusted text: it is stored and returned to its owner, never logged and never copied into audit details.
+
+`201` means "decided and recorded". It is **not** an access grant: read `decision`.
+
+```json
+{
+  "requestId": "9a0e…",
+  "serverId": "6f1c…",
+  "hostname": "web01",
+  "reason": "check slow queries",
+  "decision": "APPROVED",
+  "decisionMethod": "RBAC",
+  "decisionReason": "ssh_grant",
+  "maxSessionMinutes": 15,
+  "riskScore": null,
+  "factorScores": null,
+  "requestedAt": "2026-12-06T12:00:00.000Z",
+  "decidedAt": "2026-12-06T12:00:00.004Z",
+  "certificate": null
+}
+```
+
+A denied request has `"decision": "DENIED"`, `"decisionReason": "no_ssh_grant"` or `"server_disabled"` and `"maxSessionMinutes": null`. `riskScore` and `factorScores` are SQL `NULL` (the risk engine is a later feature; no scores are invented). `certificate` is always `null`.
+
+**`GET /api/v1/access/requests/:id`** → `200` with the same fields except `certificate`, only for the caller's own request. Another user's request (including for `senior`) and a non-existent id give the identical `404`; the ownership check is part of the SQL query.
+
+**Errors** (fixed bodies, nothing submitted is echoed):
+
+| Status | Body `message`                       | When                                                                                                                                                       |
+| ------ | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | `Invalid request`                    | malformed JSON body, non-JSON content type, extra or missing field, malformed UUID or reason                                                               |
+| 401    | `Authentication required`            | missing, invalid, expired or enrollment token; account locked, temporarily locked, MFA off or gone (at the guard or at decision time)                      |
+| 404    | `Not found`                          | unknown `serverId`; request id that does not exist or belongs to someone else                                                                              |
+| 503    | `Authentication service unavailable` | the guard cannot read the account (database down)                                                                                                          |
+| 503    | `Service unavailable`                | decision, audit or lookup failure, inconsistent authorization data, unknown `COMMIT` outcome, request or decision capacity reached (with `Retry-After: 1`) |
+
+Every `503` logs a sanitized `ACCESS UNAVAILABLE` alert (error class and code only); a capacity refusal logs the fixed warning `ACCESS OVERLOADED` instead. In production, `SafeConsoleLogger` withholds error-level text, as for authentication, except the allowlisted `ACCESS DECISION OUTCOME UNKNOWN` event.
+
+**Stored row** (`access_requests`): server-generated `id`, `requested_at` and `decided_at` (both the transaction start, which is the decision's time cutoff), authenticated `user_id`, trusted `server_id`, validated `source_ip`, `decision`, `decision_method = RBAC`, server-generated `decision_reason`, `decided_by = NULL` (automated), `max_session_minutes` only when approved, `risk_score` and `factor_scores` SQL `NULL`. No `PENDING` rows, manual approvals, certificates or sessions are created.
+
+**Audit event** `access.request.decided`: actor = the user, target `access_request:<id>`, details `{requestId, serverId, hostname, decision, decisionMethod, decisionReason, maxSessionMinutes, source}`.
+
+**Limits.** Requests are not rate-limited per user yet (an authenticated user can create many recorded requests). Unknown-target probes are not audited (only `404`). No schema, migration or grant change was needed: the runtime role already has `SELECT, INSERT` on `access_requests` and `INSERT` on `audit_log`.
+
 ## Security controls
 
 - **Loopback-only binding** (`127.0.0.1`), enforced by configuration validation.
@@ -243,6 +384,7 @@ Enabled MFA is never replaced through the API, and there is no public MFA reset.
 - **Sanitised logging.** Every log call, including NestJS's own startup and request error logging, goes through `SafeConsoleLogger`:
   - Error and fatal entries print a fixed "Internal error (details withheld)" text with the logger context only.
   - Error messages, error objects and stack traces are dropped.
+  - One narrow exception: an error-level message that **exactly** matches an event in `src/common/safe-log-events.ts` is printed as given, but only when the call carries nothing else except a valid context name (no error object, no stack). Today the allowlist has one event, `ACCESS DECISION OUTCOME UNKNOWN` (fixed text, two UUIDs, an error class name, an optional code of at most 16 characters). Anything that differs, even by one character, is withheld. Fatal entries are always withheld. Existing authentication error logs (for example `FAILURE OUTCOME UNKNOWN`) are not on the list and remain withheld, unchanged.
   - Startup failures are reported by `describeStartupError()`. It prints only fixed text: an allowlisted configuration message, an allowlisted system error (`EADDRINUSE`, `EACCES`, `EADDRNOTAVAIL`), or a generic fallback.
 - **Graceful shutdown** on SIGTERM/SIGINT (`enableShutdownHooks`).
 - **No credentials in the code.** Authentication secrets come only from the environment and are never logged.
@@ -254,7 +396,7 @@ Enabled MFA is never replaced through the API, and there is no public MFA reset.
   - `HealthService` and `HealthController` (with an injected mock);
   - configuration validation;
   - startup error allowlisting, including hostile error objects;
-  - the sanitising logger, including NestJS's own initialisation failure logging;
+  - the sanitising logger, including NestJS's own initialisation failure logging, the exact-match event allowlist (near misses, extra parameters, stacks and fatal level withheld; existing authentication error logs still withheld);
   - the request-body error handler.
 - **E2E** (`npm run test:e2e`):
   - `test/app.e2e-spec.ts` builds the app with the shared `createApp()` and listens on `127.0.0.1` with a random port. It checks routes, 404s, headers, CORS and generic request-body errors, using synthetic sentinel values.
@@ -268,6 +410,8 @@ Enabled MFA is never replaced through the API, and there is no public MFA reset.
     - the `npm start` command with a temporary `.env` file in a temporary working directory. Any existing local `.env` file is never read or changed.
   - `test/auth.e2e-spec.ts`: authentication routes without a database or directory: strict body validation, generic errors, `503` when LDAP or PostgreSQL is unreachable, token rejection (missing, malformed, tampered, wrong algorithm, issuer, audience, purpose, expired), the source throttle ignoring `X-Forwarded-For`, no secrets in logs, and startup refusal of `ldap://`, missing or weak keys.
   - `test/ldaps-tls.e2e-spec.ts`: the **real** `ldapts` client against local TLS listeners with a throwaway CA: a trusted certificate completes the handshake; an untrusted issuer, a wrong host name, a plain-TCP server, a silent server and a closed port all fail closed, and no LDAP data or password is sent to them. This is a transport test, not a FreeIPA test.
+  - `test/access-admission.e2e-spec.ts`: `POST /access/requests` admission without a database. The real application runs; only the guard's account lookup and the Prisma client are in-memory fakes that the test can hold open (test-only coordination, no production hook). Over the limit, valid requests get `503` with `Retry-After: 1` and never reach the account lookup; invalid or missing tokens stay `401`; `GET /servers` and `GET /me` still answer; permits are held through the decision transaction; every outcome (`201`, `400`, `401`, `404`, lookup failure `503`, rollback, unknown `COMMIT`) releases the permit; a client that disconnects during the account lookup or the decision transaction does not release the permit until that work has settled.
+  - `test/access.e2e-spec.ts`: RBAC and access-request routes without a database: every route refuses missing, malformed, expired, wrong-audience, tampered and enrollment tokens (`401`) and fails closed with a valid token while the database is down (`503`); with the account and access repositories replaced by in-memory fakes, strict body validation (including client-supplied user, roles, decision, duration, source address and risk fields), JSON-only bodies, `201` for both `APPROVED` and `DENIED`, forwarding headers ignored for the source address, `401`/`404`/`503` bodies, no-store headers, owner-scoped lookups, and no reason or token in the logs. These fakes do not test the SQL policy. A third part keeps the **real** `AccessRepository` and the production `SafeConsoleLogger` and replaces only the Prisma client: an unknown `COMMIT` gives the generic `503` after exactly one transaction attempt, and the emitted log (after filtering) contains the exact event with the server-generated request id and no reason, token or database text; with a write limit of 1 and one decision held open, a second decision gets `503` with `Retry-After: 1` without opening a transaction, `GET /servers` still answers `200`, and capacity returns after release.
   - E2E tests that start the application get synthetic settings (random keys, a throwaway CA, an unresolvable `.invalid` LDAP host, a closed database port) from `test/support/auth-test-env.ts`.
 - **Unit tests for authentication** (`src/auth/**/*.spec.ts`): configuration validation, the MFA envelope (round trip, tampering of each part, wrong key, wrong key id, wrong user), TOTP (RFC 6238 vectors, step boundaries, malformed codes), tokens, request parsing (including LDAP filter and DN characters), the LDAP session with a fake client (empty password, ambiguity, identity checks, unbind on every path), the throttle, the error filter and the login service decisions.
 - **Directory search transport tests** (`test/ldap-search.e2e-spec.ts`): the **real** `ldapts` client over TLS against a scripted local LDAP server (`test/support/fake-ldap-server.ts`). They show the `sizeLimit` truncation behaviour of the pinned client, and that a truncated result, a search reference, a non-success status or a result that needs a second page is refused. They count the search requests on the wire (one for a complete result; never more than two, even against a server that keeps sending cookies), show that the pinned client sends the paging control as non-critical, and that refused identities cause no user bind on the wire. This is not a FreeIPA test.
@@ -287,6 +431,8 @@ Enabled MFA is never replaced through the API, and there is no public MFA reset.
   - a complete database outage fails closed with sanitized alerts.
 
   Mutation checks on the delivery function (without the row lock, or without the "already delivered" check) make these tests fail. The attempt lock itself (`attempt-lock.db-spec.ts`) is tested with independent pools, a killed process, a terminated session, the hold limit, the server idle timeout and pool exhaustion. With real row locks held by a separate transaction: issuer role removal, issuer `LOCKED` and issuer lockout during issuance and consumption; an activation code that expires while its request waits for a lock; concurrent cross-account operations without deadlock. Audit-append failures are real: a separate transaction holds the audit-chain lock, so the application's append times out and PostgreSQL rolls the transaction back (no token, code or secret is returned; nothing is weakened). A log-hygiene test captures all application output. They use the same guarded `zt_test` reset as `test:db`, in a separate Jest configuration because they add users to the shared fixture.
+
+- **Real-database RBAC and access-request tests** (`npm run test:db:access`, `test/db/access/`): the full HTTP application against `zt_test` (same guarded reset, separate Jest configuration). They cover every seed role on every target (`POST` and `GET /servers`), no roles, multiple roles with the minimum granting duration, a `can_ssh = false` row that neither denies nor shortens, disabled targets (including `senior`, and enable/disable toggling), grant revocation, deletion and duration changes, role removal after token issuance, a role removed and an account locked/MFA-disabled/temporarily locked **between the guard and the decision** (the stale guard role list is not trusted; an ineligible account gets `401` and nothing is recorded), locked/MFA-off accounts on every route, missing/tampered/expired/enrollment/unknown-user tokens, 30 decisions plus 10 listings (10 concurrent waves of 3 + 1, below the write limit) while the user's two granting roles are swapped atomically (every answer and row matches exactly one committed state), malformed and client-supplied fields (nothing recorded), forwarding-header spoofing (`source_ip` stays the peer), unknown targets (`404`, no row, no audit), stored row fields (SQL `NULL` risk data, `decided_by` `NULL`, `decided_at >= requested_at`, trimmed reason), exact audit events and chain validity, audit-chain contention rolling the decision back (`503`, no row, no audit, sanitized logs), **write admission under audit-lock contention** (the audit-chain lock is held; 12 concurrent decisions: 4 admitted and waiting, 8 refused at once with `503` and `Retry-After: 1`; meanwhile `GET /servers`, `GET /me` and a lookup answer in under 1.5 s; after release 4 rows, 4 audit events, valid chain), **account-lookup-stage pressure** (the audit-chain lock is held, two POSTs wait in their decision transactions and two are held in the account lookup by a test-only spy on `findCurrentUser`; 20 more valid POSTs are refused at once with `503` and `Retry-After: 1` and none reaches the account lookup; an invalid token is still `401`; `GET /servers`, `GET /me` and a lookup answer meanwhile; after release 4 rows, 4 audit events, valid chain, all permits free), a **deterministic lockout boundary** (the decision transaction is paused by the test after its first statement, a lockout ending 1 ms after the transaction start is committed and allowed to expire by the database clock before the facts snapshot: still `401`, nothing recorded; a lockout ending 1 ms before the start is approved), owner-only lookups (another user and `senior` get the same `404` as a random id), and no certificate or session rows. Mutation checks: ignoring `can_ssh` in the policy SQL, dropping the owner condition from the lookup, using `statement_timestamp()` or `clock_timestamp()` as the cutoff, removing the write admission limit (protected reads then took about 2.7 s, waiting for pooled connections, instead of a few milliseconds), or removing the POST request admission limit (extra POSTs then reach the account lookup) makes these tests fail. The lockout boundary for `GET /servers` cannot be paused the same way (its single statement runs in an implicit transaction with no step to intercept without a production test hook); it uses the same `transaction_timestamp()` cutoff, which the unit SQL test checks.
 
 ## Database
 
@@ -433,6 +579,9 @@ ZT_ENV_FILE=~/.local/share/zt-gateway-dev/test.env npm run test:db   # resets zt
 - **One attempt per account at a time.** A second concurrent login, enrollment or confirmation for the same account is refused (`401`, not counted) even if its credentials are right; the user retries. A busy account holds one connection of the per-process lock pool (4); when that pool is exhausted, new attempts get `503`. If an attempt lock is lost (its database session ends during a check), a replacement attempt may start while the old directory bind is still being processed by the server: the old result is never used or written, but FreeIPA may still have counted that bind, and the API does not count it (at most one uncounted check per lock-loss event; such an event needs a database connection failure or the 60-second hold limit).
 - **An unrecorded check.** If the database cannot record a result (the lock was lost, the enqueue rolled back, or the outcome of `COMMIT` is unknown and it did not commit), the check happened but is not counted. The response is then always `503`, whatever the result was, so it reveals nothing, and the case is logged (`FAILURE NOT RECORDED` or `FAILURE OUTCOME UNKNOWN`).
 - **Audit outbox limits.** A counted failure whose delivery failed is durable but **pending**: it is in the chain only after the operator runs `deliver`. Pending events are found by `status`/`list`; there is no background worker or automatic alert beyond the application log. During a complete database outage nothing can be written, so the only signal is the application log (`AUTH UNAVAILABLE`, `FAILURE NOT RECORDED`, `FAILURE OUTCOME UNKNOWN`); an independent external journal is outside this gate. **Accepted least-privilege limitation:** the delivery function's `SECURITY DEFINER` owner is the trusted non-superuser schema owner (existing role architecture, the same as the audit-chain trigger), which holds more privileges than the function needs. What the function can do is limited by its fixed, schema-qualified SQL, the pinned `search_path` and its `EXECUTE` grants, not by the definer's privileges. A dedicated narrower definer role was considered and not adopted (it would need a new cluster role). `inspect` scans `audit_log` details without an index (acceptable at the current size).
+- **Access request admission: two open review findings (accepted, not fixed).** The last independent Codex review returned **CHANGES REQUIRED**. The owner accepted both findings as limitations for the isolated, single-process university MVP (details and future fixes in ADR-016):
+  - **High:** if starting the decision transaction times out (`maxWait`) while `BEGIN` is still running on a connection, the permits are released before that connection is returned. A stalled start can then let POSTs use more than 4 of the 10 pooled connections and slow or fail other protected requests. Future fix: keep the permits until the connection is returned or discarded.
+  - **Medium:** an account lookup that hangs in the database keeps its POST permit. Four hanging lookups make every later POST get `503` until they finish. Future fix: a query deadline that cancels the lookup before the permit is released.
 - **Issuer revocation ordering (accepted).** A `senior` membership removal that overlaps an issuance or enrollment already past its authorization decision point is ordered after it (see **Issuer authorization point**). This is the accepted Gate B design; no `user_roles` trigger or extra grant is planned for it.
 - **LDAP-only disablement.** Disabling an account only in FreeIPA (`nsAccountLock`) stops new logins, but an access token that was already issued stays valid until it expires (at most 30 minutes): the per-request check reads the local account, not the directory. To revoke access at once, also set the local account to `LOCKED`.
 - **Directory search size is not bounded by the client** (non-critical paging control in the pinned `ldapts`). Verified paging and a service-account size limit on FreeIPA are a mandatory deployment prerequisite (see **Directory search bound**).
