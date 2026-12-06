@@ -1,6 +1,8 @@
 /**
- * Guard for POST /access/requests: bounded admission, then the unchanged
- * access token guard.
+ * Guard for the write routes POST /access/requests and
+ * POST /certificates/:id/revoke: bounded admission (one shared set of
+ * permits, provided by CertificatesModule), then the unchanged access token
+ * guard.
  *
  *   1. Local token check (no database): the bearer header and the access
  *      token are verified exactly as the access token guard does. A missing

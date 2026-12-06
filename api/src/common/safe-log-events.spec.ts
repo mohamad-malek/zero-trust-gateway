@@ -1,6 +1,12 @@
 import {
   ACCESS_OUTCOME_UNKNOWN_TEXT,
   accessOutcomeUnknownEvent,
+  CERTIFICATE_ISSUANCE_UNKNOWN_TEXT,
+  CERTIFICATE_KRL_NOT_PUBLISHED_TEXT,
+  CERTIFICATE_REVOCATION_UNKNOWN_TEXT,
+  certificateIssuanceUnknownEvent,
+  certificateKrlNotPublishedEvent,
+  certificateRevocationUnknownEvent,
   isSafeErrorEvent,
   safeCause,
 } from './safe-log-events';
@@ -58,5 +64,57 @@ describe('safe log events', () => {
     expect(isSafeErrorEvent(new Error(event))).toBe(false);
     expect(isSafeErrorEvent([event])).toBe(false);
     expect(isSafeErrorEvent(undefined)).toBe(false);
+  });
+
+  it('certificate events: ids, class and code only; longest cause still allowlisted', () => {
+    const longCause = Object.assign(new Error(SENTINEL), {
+      name: `E${'x'.repeat(63)}`,
+      code: 'C'.repeat(16),
+    });
+    const issued = certificateIssuanceUnknownEvent(REQUEST, USER, longCause);
+    const revoked = certificateRevocationUnknownEvent(
+      REQUEST,
+      USER,
+      true,
+      longCause,
+    );
+    const unlisted = certificateRevocationUnknownEvent(
+      REQUEST,
+      USER,
+      false,
+      longCause,
+    );
+    const notPublished = certificateKrlNotPublishedEvent(
+      REQUEST,
+      USER,
+      longCause,
+    );
+    expect(issued.startsWith(CERTIFICATE_ISSUANCE_UNKNOWN_TEXT)).toBe(true);
+    expect(revoked.startsWith(CERTIFICATE_REVOCATION_UNKNOWN_TEXT)).toBe(true);
+    expect(revoked).toContain(' krl=listed ');
+    expect(unlisted).toContain(' krl=not_listed ');
+    expect(notPublished.startsWith(CERTIFICATE_KRL_NOT_PUBLISHED_TEXT)).toBe(
+      true,
+    );
+    for (const event of [issued, revoked, unlisted, notPublished]) {
+      expect(isSafeErrorEvent(event)).toBe(true);
+      expect(event).not.toContain(SENTINEL);
+    }
+    expect(
+      isSafeErrorEvent(certificateIssuanceUnknownEvent('x', USER, longCause)),
+    ).toBe(false);
+    expect(
+      isSafeErrorEvent(
+        certificateRevocationUnknownEvent(REQUEST, 'y', true, longCause),
+      ),
+    ).toBe(false);
+    expect(
+      isSafeErrorEvent(certificateKrlNotPublishedEvent('x', USER, longCause)),
+    ).toBe(false);
+    expect(isSafeErrorEvent(revoked.replace('krl=listed', 'krl=maybe'))).toBe(
+      false,
+    );
+    expect(isSafeErrorEvent(`${notPublished} ${SENTINEL}`)).toBe(false);
+    expect(isSafeErrorEvent(`${revoked} ${SENTINEL}`)).toBe(false);
   });
 });

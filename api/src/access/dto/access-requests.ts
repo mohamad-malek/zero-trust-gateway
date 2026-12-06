@@ -1,10 +1,16 @@
 /**
  * Strict request validation for the access endpoints.
  *
- * POST /access/requests accepts a JSON object with exactly two string keys:
- *   serverId  canonical lowercase UUID of a target in the inventory
- *   reason    why access is needed: 1-500 characters after trimming, one
- *             line of printable text
+ * POST /access/requests accepts a JSON object with two required string keys
+ * and one optional key:
+ *   serverId   canonical lowercase UUID of a target in the inventory
+ *   reason     why access is needed: 1-500 characters after trimming, one
+ *              line of printable text
+ *   publicKey  optional: the client's OpenSSH Ed25519 public key line
+ *              (ssh-public-key.ts). With it, an approved request is issued
+ *              a certificate for exactly this key; without it, no
+ *              certificate is issued. Private keys, certificates, other key
+ *              types, unsafe characters and oversized input are refused.
  * Any other key is refused, including attempts to choose the user, roles,
  * permissions, decision, duration, source address or risk values: those are
  * always decided by the server. Errors use one fixed 400 message and never
@@ -17,6 +23,10 @@
  * log or dashboard view cannot be split or visually reordered by it.
  */
 import { BadRequestException } from '@nestjs/common';
+import {
+  parseEd25519PublicKey,
+  type SshPublicKey,
+} from '../../certificates/ssh-public-key';
 
 export const INVALID_REQUEST_MESSAGE = 'Invalid request';
 
@@ -31,6 +41,8 @@ export interface CreateAccessRequest {
   readonly serverId: string;
   /** Trimmed, non-blank, single-line printable text. */
   readonly reason: string;
+  /** Validated client key; absent when no certificate is requested. */
+  readonly publicKey?: SshPublicKey;
 }
 
 function invalid(): BadRequestException {
@@ -82,14 +94,15 @@ export function parseCreateAccessRequest(body: unknown): CreateAccessRequest {
     throw invalid();
   }
   const keys = Object.keys(body);
+  const withKey = Object.hasOwn(body, 'publicKey');
   if (
-    keys.length !== 2 ||
+    keys.length !== (withKey ? 3 : 2) ||
     !Object.hasOwn(body, 'serverId') ||
     !Object.hasOwn(body, 'reason')
   ) {
     throw invalid();
   }
-  const { serverId, reason } = body as Record<string, unknown>;
+  const { serverId, reason, publicKey } = body as Record<string, unknown>;
   if (typeof serverId !== 'string' || !UUID_PATTERN.test(serverId)) {
     throw invalid();
   }
@@ -104,7 +117,16 @@ export function parseCreateAccessRequest(body: unknown): CreateAccessRequest {
   if (trimmed.length === 0) {
     throw invalid();
   }
-  return { serverId, reason: trimmed };
+  if (!withKey) {
+    return { serverId, reason: trimmed };
+  }
+  let key: SshPublicKey;
+  try {
+    key = parseEd25519PublicKey(publicKey);
+  } catch {
+    throw invalid();
+  }
+  return { serverId, reason: trimmed, publicKey: key };
 }
 
 /** Path parameter of GET /access/requests/:id. */

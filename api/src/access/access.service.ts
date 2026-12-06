@@ -8,9 +8,18 @@
  *
  * HTTP success is not the access decision: POST /access/requests answers
  * 201 for every request that was decided and recorded, and the body's
- * `decision` (APPROVED or DENIED) is the authorization result. No
- * certificate, session or pending/manual decision is created here; the
- * response's `certificate` is always null.
+ * `decision` (APPROVED or DENIED) is the authorization result. No session
+ * or pending/manual decision is created here.
+ *
+ * Certificates: when the body carries a validated public key, issuance is
+ * checked to be possible BEFORE the decision is recorded (configured, not
+ * the CA key). After an APPROVED decision has committed, the certificates
+ * module decides again on current data and issues one certificate bound to
+ * that key (certificates.repository.ts). The response's `certificate` is
+ * null for a DENIED decision or a request without a key. If issuance is
+ * refused or fails, the request stays recorded as approved, the HTTP answer
+ * is the issuance error (401, 403 or 503), and no certificate exists for
+ * it; that approval can never be used for signing later.
  */
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
@@ -23,6 +32,10 @@ import {
   type AuthorizedServer,
 } from './access.repository';
 import type { CreateAccessRequest } from './dto/access-requests';
+import {
+  CertificatesService,
+  type CertificateView,
+} from '../certificates/certificates.service';
 
 export interface ServersResponse {
   readonly servers: readonly {
@@ -51,8 +64,8 @@ export interface AccessRequestView {
 }
 
 export interface AccessRequestCreated extends AccessRequestView {
-  /** No certificate is issued by RBAC authorization (next gate). */
-  readonly certificate: null;
+  /** Issued for an approved request with a public key; otherwise null. */
+  readonly certificate: CertificateView | null;
 }
 
 function toServer(
@@ -89,7 +102,10 @@ function toView(record: AccessRequestRecord): AccessRequestView {
 
 @Injectable()
 export class AccessService {
-  constructor(private readonly repository: AccessRepository) {}
+  constructor(
+    private readonly repository: AccessRepository,
+    private readonly certificates: CertificatesService,
+  ) {}
 
   /** GET /servers: currently authorized, enabled targets. */
   async listServers(user: CurrentUser): Promise<ServersResponse> {
@@ -106,6 +122,9 @@ export class AccessService {
     body: CreateAccessRequest,
     sourceAddress: string,
   ): Promise<AccessRequestCreated> {
+    if (body.publicKey !== undefined) {
+      this.certificates.assertIssuable(body.publicKey);
+    }
     const result = await this.repository.decideAndRecord({
       requestId: randomUUID(),
       userId: user.id,
@@ -118,8 +137,21 @@ export class AccessService {
         throw authRequired();
       case 'unknown_server':
         throw notFound();
-      case 'recorded':
-        return { ...toView(result.record), certificate: null };
+      case 'recorded': {
+        const view = toView(result.record);
+        if (
+          result.record.decision !== 'APPROVED' ||
+          body.publicKey === undefined
+        ) {
+          return { ...view, certificate: null };
+        }
+        const certificate = await this.certificates.issueForRequest(
+          user,
+          result.record.id,
+          body.publicKey,
+        );
+        return { ...view, certificate };
+      }
     }
   }
 
