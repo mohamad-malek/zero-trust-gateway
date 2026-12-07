@@ -7,4 +7,4 @@ exec /usr/bin/env -i \
   SSH_ORIGINAL_COMMAND="${SSH_ORIGINAL_COMMAND-}" \
   SSH_USER_AUTH="${SSH_USER_AUTH-}" \
   TERM="${TERM-}" \
-  /usr/bin/node /opt/gw/lib/gw-shell/front.js
+  /opt/gw/node/bin/node /opt/gw/lib/gw-shell/front.js

@@ -1,0 +1,56 @@
+#!/bin/sh
+# Creates the INITIAL, empty KRL. Only for a system that never had one: on the
+# existing Gateway the KRL is there and this must not be run. A lost or
+# damaged KRL is restored with "KRL recovery" (api/README.md), never with this.
+#
+#   sudo -u gwapi /bin/sh init-krl KRL CA_PUBLIC_KEY [SSH_KEYGEN]
+#
+# It runs entirely as the API service user, which owns the KRL directory, and
+# refuses root and any other user before it touches a file: root must not
+# create or change files in a directory that another account can write.
+#
+# The KRL is prepared under a temporary name in the same directory and
+# published with a hard link, which is atomic and never replaces a file: if
+# anything is, or appears, at the destination, it stays as it is.
+set -eu
+PATH=/usr/bin:/bin
+umask 077
+
+die() {
+  echo "init-krl: $*" >&2
+  exit 1
+}
+
+euid=$(id -u)
+[ "$euid" != 0 ] || die "must not run as root: use sudo -u gwapi"
+gwapi=$(id -u gwapi 2>/dev/null) || die "there is no gwapi account"
+[ "$euid" = "$gwapi" ] || die "must run as gwapi: use sudo -u gwapi"
+
+usage() {
+  echo "usage: init-krl KRL CA_PUBLIC_KEY [SSH_KEYGEN]" >&2
+  exit 2
+}
+case $# in 2 | 3) ;; *) usage ;; esac
+for arg in "$@"; do
+  case $arg in '' | -*) usage ;; esac
+done
+krl=$1 ca=$2 keygen=${3:-/usr/bin/ssh-keygen}
+
+exists() {
+  die "$krl already exists: left unchanged"
+}
+if [ -e "$krl" ] || [ -L "$krl" ]; then exists; fi
+
+new=$(mktemp "$krl.new.XXXXXXXX")
+trap 'rm -f -- "$new"' EXIT
+"$keygen" -k -f "$new" -s "$ca" /dev/null
+"$keygen" -Q -l -f "$new" >/dev/null
+chmod 0644 "$new"
+sync -- "$new"
+ln -T -- "$new" "$krl" || {
+  if [ -e "$krl" ] || [ -L "$krl" ]; then exists; fi
+  echo "init-krl: cannot publish $krl" >&2
+  exit 1
+}
+sync -- "$(dirname -- "$krl")"
+echo "init-krl: created $krl"

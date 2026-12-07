@@ -523,16 +523,26 @@ A certificate signed by a different CA cannot be revoked with this KRL: `503`.
 **Consuming the KRL (deployment, not done in this gate).** On the Gateway (reference section 11.1):
 
 ```text
-# /etc/ssh/sshd_config.d/gw.conf (planned)
+# Inside "Match Group gw-users" (../gw-shell/examples/sshd_config.d-gw.conf)
 TrustedUserCAKeys /etc/gw/ca/user_ca.pub
-RevokedKeys /etc/gw/ca/revoked_keys
+RevokedKeys /etc/gw/krl/revoked_keys
 ```
 
-`sshd` reads `RevokedKeys` at each authentication, so a published revocation applies to the **next** login without a reload. If the file is missing or unreadable, `sshd` refuses all public-key logins, so the initial (empty) KRL must be created at deployment: `ssh-keygen -k -f /etc/gw/ca/revoked_keys -s /etc/gw/ca/user_ca.pub /dev/null`. The API service user must be able to replace that file (it writes a temporary file in the same directory and renames it) and to create and open the lock file `<SSH_KRL_FILE>.lock` (mode `0600`, never removed). Only the API writes the KRL; an operator who must change it by hand takes the same lock (`flock <SSH_KRL_FILE>.lock …`). `/usr/bin/flock` (util-linux) is required on the Gateway. Copying the KRL to the targets is needed only for certificates that targets accept, which belongs with the gateway-to-target hop.
+`sshd` reads `RevokedKeys` at each authentication, so a published revocation applies to the **next** login without a reload. If the file is missing or unreadable, `sshd` refuses all public-key logins for the accounts that the directive applies to.
 
-**KRL recovery (manual procedure).** A stale KRL (for example an older copy restored from a backup or a system snapshot) can be missing revocations that were already acknowledged with `200`. Use the operator command `npm run krl:recover -- …` (compiled `dist/certificates/krl-recovery-cli.js`; settings `SSH_*` as for the API and, for `reconcile`, `DB_*`, from the environment or `ZT_ENV_FILE`). Both steps take the same KRL `flock` as the API. **The order is mandatory:**
+**Initialization (once, only on a system that never had a KRL).** The file is `/etc/gw/krl/revoked_keys`, in a directory the API service user (`gwapi`) can write. **On the existing Gateway it already exists: do not run this.** [`../gw-shell/tools/init-krl`](../gw-shell/tools/init-krl) runs entirely as `gwapi` (it refuses root and any other user before touching a file), prepares an empty KRL under a temporary name and publishes it with an atomic hard link, which never replaces a file: whatever is at the destination, even if it appeared during preparation, stays.
 
-1. **Isolate user SSH access (required)**, before anything else, with a control that does **not** depend on the KRL. For example, a temporary rule that allows Gateway TCP/22 only from the maintenance source; the exact control is part of the approved operation and recovery plan. Keep maintenance access (the maintenance login or the VM console) available. This isolation stays in place **throughout** recovery, including when any step, `fsync` or put-back fails. It is lifted only in step 7.
+```sh
+sudo -u gwapi /bin/sh /opt/gw/tools/init-krl /etc/gw/krl/revoked_keys /etc/gw/ca/user_ca.pub
+```
+
+If an existing KRL is lost, stale or damaged, do not initialize a new one: follow **KRL recovery** below.
+
+The API service user must be able to replace that file (it writes a temporary file in the same directory and renames it) and to create and open the lock file `<SSH_KRL_FILE>.lock` (mode `0600`, never removed). Only the API writes the KRL; an operator who must change it by hand takes the same lock (`flock <SSH_KRL_FILE>.lock …`). `/usr/bin/flock` (util-linux) is required on the Gateway. Copying the KRL to the targets is needed only for certificates that targets accept, which belongs with the gateway-to-target hop.
+
+**KRL recovery (manual procedure).** On the Gateway `<SSH_KRL_FILE>` below is `/etc/gw/krl/revoked_keys` (lock file `/etc/gw/krl/revoked_keys.lock`). A stale KRL (for example an older copy restored from a backup or a system snapshot) can be missing revocations that were already acknowledged with `200`. Use the operator command `npm run krl:recover -- …` (compiled `dist/certificates/krl-recovery-cli.js`; settings `SSH_*` as for the API and, for `reconcile`, `DB_*`, from the environment or `ZT_ENV_FILE`). Both steps take the same KRL `flock` as the API. **The order is mandatory:**
+
+1. **Isolate user SSH access (required)**, before anything else, with a control that does **not** depend on the KRL. For example, a temporary rule that allows Gateway TCP/22 only from the maintenance source; the exact control is part of the approved operation and recovery plan. Keep maintenance access (the maintenance login or the VM console) available. This isolation stays in place **throughout** recovery, including when any step, `fsync` or put-back fails. It is lifted only in step 8.
 2. **Stop the API service (required).** No certificate is issued or revoked during recovery.
 3. **Disable user certificate authentication (required), BEFORE any stale KRL is restored:** `npm run krl:recover -- lockdown [--base <trusted-krl>]`. It installs the base (default: the current KRL) with the **user CA public key itself listed as revoked**, so OpenSSH refuses **every** certificate of this CA. Every serial of this CA that the current KRL still lists is kept. Check that `ssh-keygen -Q -f <SSH_KRL_FILE> <CA public key>` reports `REVOKED`. **Never copy an older KRL over `SSH_KRL_FILE`.** The stale content enters only through `--base`, and it is installed already locked down, in one atomic rename. Use `--base` here only if the current KRL is missing or corrupt: lockdown of a corrupt file fails and changes nothing, and `sshd` already refuses all public-key logins in that state. If a whole-system restore has already put an older KRL in place, apply step 1 first, then run this step from the VM console or the maintenance login.
 4. **Maintenance access is preserved.** The lockdown entry names only the user CA key. Plain keys and other CAs are not affected:
@@ -554,12 +564,30 @@ RevokedKeys /etc/gw/ca/revoked_keys
    If even that put-back fails, the command says so: user SSH stays isolated (step 1); run lockdown, then reconcile again.
 
 6. **Fail closed.** Without `--unknown-commits-complete` (the operator's statement that every unknown-`COMMIT` event since the base KRL was written is supplied), reconcile is **refused** while any certificate of this CA that is neither revoked nor listed is still valid. It names the time at which they have all expired (at most 15 minutes after issuance); run it again after that time. Any refusal or failure leaves the lockdown and the user SSH isolation in place (unreadable, corrupt or locked-down base; unknown certificate id; database or `ssh-keygen` error; lock timeout; `fsync` failure).
-7. **Re-enable user SSH only after successful reconciliation and verification:**
+7. **Restore the manual revocations**, while user SSH is still isolated and the API still stopped. Reconcile rebuilds from the base, the `--include` KRLs and the database. A revocation made **outside** the API after the base was written (a key, a key ID or a serial added by hand) may be in none of them, and reconcile's message "certificate authentication is allowed again" does not account for it. Write all such entries into a [KRL specification](https://man.openbsd.org/ssh-keygen#KEY_REVOCATION_LISTS) file readable by `gwapi` (`serial:`, `id:`, `key:`, `sha256:` lines) and add them under the KRL lock:
+
+   ```sh
+   krl=/etc/gw/krl/revoked_keys
+   ca=/etc/gw/ca/user_ca.pub
+   spec=/etc/gw/manual-revocations.krlspec
+   sudo -u gwapi flock --exclusive --wait 5 "$krl.lock" sh -ec '
+     cp -p -- "$1" "$1.manual"
+     ssh-keygen -k -u -f "$1.manual" -s "$2" "$3"
+     sync -- "$1.manual"
+     mv -- "$1.manual" "$1"
+     sync -- "$(dirname -- "$1")"' sh "$krl" "$ca" "$spec"
+   sudo -u gwapi ssh-keygen -Q -l -f "$krl"
+   ```
+
+   **Verify every entry**: it appears in the listing, and where the revoked key or certificate file is available, `ssh-keygen -Q -f <SSH_KRL_FILE> <file>` reports `REVOKED`. If there were no manual revocations, record that. If they cannot be established or one does not verify, **keep user SSH isolated**.
+
+8. **Re-enable user SSH only after successful reconciliation and verification:**
    1. reconcile reported success;
    2. `ssh-keygen -Q -f <SSH_KRL_FILE> <CA public key>` reports `ok` (lockdown removed);
-   3. revoked certificates report `REVOKED`, for example the serials named in the recovery.
+   3. revoked certificates report `REVOKED`, for example the serials named in the recovery;
+   4. every manual revocation of step 7 is verified.
 
-   Then start the API again and lift the step 1 isolation. Re-add by hand any KRL entries made **outside** the API after the base was written; they are not in the database.
+   Only then start the API again and lift the step 1 isolation.
 
 Residual: between the last rename and its failed directory `fsync`, `sshd` can read the complete reconciled KRL for a moment before the locked-down one is put back. That KRL already lists every revocation. Because user SSH is isolated independently (step 1), users cannot connect during that moment. After a power loss during recovery, either complete file may be on disk: keep the isolation, run lockdown and reconcile again.
 
@@ -579,16 +607,16 @@ Verified on `zt_test` with the real command (`test/db/certificates/krl-recovery.
 
 The forced command `gw-shell` (code in `src/gw-shell/`, launchers and examples in [`../gw-shell/`](../gw-shell/README.md)) gives an authenticated user an interactive session on one approved target through a **second SSH connection**. The API decides; the shell relays.
 
-**Flow.** `sshd` verifies the certificate and starts `gw-shell` (front stage, the user's account). The front stage accepts exactly one server name, reads the certificate `sshd` authenticated (`SSH_USER_AUTH`) and starts the session stage as the service account through `sudo`. The session stage makes a throw-away Ed25519 key and calls `POST /internal/grants/check` on loopback. The API verifies the certificate's CA signature, then in one transaction (certificate row locked) checks the serial, request binding, owner, validity, revocation, account status, MFA, current RBAC grant and target, inserts the `LIVE` session and appends `session.started`. It signs a distinct second-hop certificate (`hop2:<username>`, key ID = session UUID, `source-address` = Gateway address, `permit-pty`, at most 120 s) for the throw-away key and returns the target address from the trusted inventory. The shell runs `ssh -tt` with strict host-key checking and relays until the target exits, the user disconnects, a signal arrives or the deadline passes, then calls `POST /internal/sessions/:id/end` and removes the key.
+**Flow.** `sshd` verifies the certificate and starts `gw-shell` (front stage, the user's account). The front stage accepts exactly one server name, reads the certificate `sshd` authenticated (`SSH_USER_AUTH`) and starts the session stage as the service account through `sudo`. Because the user can call that `sudo` rule directly, the session stage first requires the certificate to equal the one in the root-owned record that a PAM session hook of `sshd` wrote for its own kernel audit session ([authentication provenance](../gw-shell/README.md#authentication-provenance)). Then it makes a throw-away Ed25519 key and calls `POST /internal/grants/check` on loopback. The API verifies the certificate's CA signature, then in one transaction (certificate row locked) checks the serial, request binding, owner, validity, revocation, account status, MFA, current RBAC grant and target, inserts the `LIVE` session and appends `session.started`. It signs a distinct second-hop certificate (`hop2:<username>`, key ID = session UUID, `source-address` = Gateway address, `permit-pty`, at most 120 s) for the throw-away key and returns the target address from the trusted inventory. The shell runs `ssh -tt` with strict host-key checking and relays until the target exits, the user disconnects, a signal arrives or the deadline passes, then calls `POST /internal/sessions/:id/end` and removes the key.
 
 **Endpoints** (loopback peer and `Authorization: Bearer <token>` only; JSON bodies with exactly the listed keys; `Cache-Control: no-store`):
 
 - `POST /internal/grants/check` with `certificate`, `username`, `target`, `publicKey`. `200 {"allowed":false,"reason":<code>}` for a denial (`invalid_certificate`, `unknown_certificate`, `certificate_mismatch`, `revoked`, `not_yet_valid`, `expired`, `wrong_user`, `account_ineligible`, `not_approved`, `wrong_target`, `no_longer_authorized`, `principal_not_allowed`, `already_claimed`; each is audited as `session.denied`), or `200 {"allowed":true,"sessionId",...,"certificate"}` for a claim. `400` invalid body, `401` wrong peer or token, `503` not configured or the outcome is unknown.
 - `POST /internal/sessions/:id/end` with `reason` (`target_exit`, `client_disconnect`, `deadline`, `terminated`, `target_connect_failed`, `internal_error`), `bytesIn`, `bytesOut`. Moves a `LIVE` session to `ENDED` (`KILLED` for `terminated`) and appends `session.ended`.
 
-**Security properties.** The OS identity comes from sudo (`SUDO_USER`), never from the client. The API stores only a digest of the service token and compares in constant time. A certificate opens at most one session (claim under a row lock; concurrent checks give exactly one). The target is the inventory row, not user text; reserved names (`internal-sftp`, `scp`, ...) are refused. The second-hop profile and principal cannot be signed as a first-hop certificate and the other way round; the CA stays in the agent and the Ansible principal is not used. No `ProxyJump`, no agent or key forwarding, host keys verified from `/etc/gw/known_hosts`.
+**Security properties.** The OS identity comes from sudo (`SUDO_USER`), never from the client. A copied certificate cannot be claimed from another login session; the binding is to the login session, not to a single process. The API stores only a digest of the service token and compares in constant time. A certificate opens at most one session (claim under a row lock; concurrent checks give exactly one). The target is the inventory row, not user text; reserved names (`internal-sftp`, `scp`, ...) are refused. The second-hop profile and principal cannot be signed as a first-hop certificate and the other way round; the CA stays in the agent and the Ansible principal is not used. No `ProxyJump`, no agent or key forwarding, host keys verified from `/etc/gw/known_hosts`.
 
-**Limitations.** Nothing here has run against a real `sshd` (SSH login, `SSH_USER_AUTH` format, sudo environment, host-key mismatch and `source-address` enforcement are Gate G checks). Revoking a certificate does not end an open session. A `SIGKILL` of the session stage leaves a `LIVE` row and a key on disk (the target certificate expires within two minutes); there is no reaper. The open ssh connection is ended at the deadline plus 5 s by `timeout`, which wraps ssh and outlives the session stage (compiled-code test: `npm run test:e2e`, `test/gw-shell-orphan.e2e-spec.ts`). A certificate opens one session. No terminal resize on the second hop. No session recording or command auditing.
+**Limitations.** The shell has not run against a real `sshd`; only the PAM and audit-session behaviour was checked on the Gateway. SSH login, the sudo environment, the provenance refusals, host-key mismatch and `source-address` enforcement are Gate G checks. Revoking a certificate does not end an open session. A `SIGKILL` of the session stage leaves a `LIVE` row and a key on disk (the target certificate expires within two minutes); there is no reaper. The open ssh connection is ended at the deadline plus 5 s by `timeout`, which wraps ssh and outlives the session stage (compiled-code test: `npm run test:e2e`, `test/gw-shell-orphan.e2e-spec.ts`). A certificate opens one session. No terminal resize on the second hop. No session recording or command auditing.
 
 ## Security controls
 

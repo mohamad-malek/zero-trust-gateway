@@ -40,7 +40,7 @@ describe('loadCertificateConfig', () => {
   const full = (): Record<string, string> => ({
     SSH_CA_PUBLIC_KEY_FILE: caFile,
     SSH_CA_AGENT_SOCKET: '/run/zt-gateway/ca-agent.sock',
-    SSH_KRL_FILE: '/etc/gw/ca/revoked_keys',
+    SSH_KRL_FILE: '/etc/gw/krl/revoked_keys',
   });
 
   function settingOf(env: Record<string, string>): string {
@@ -79,8 +79,8 @@ describe('loadCertificateConfig', () => {
     ['SSH_CA_PUBLIC_KEY_FILE', '/nonexistent/ca.pub'],
     ['SSH_CA_AGENT_SOCKET', 'agent.sock'],
     ['SSH_CA_AGENT_SOCKET', `/${'a'.repeat(120)}`],
-    ['SSH_KRL_FILE', '/etc/gw/../gw/ca/revoked_keys'],
-    ['SSH_KRL_FILE', '/etc/gw/ca/\nrevoked'],
+    ['SSH_KRL_FILE', '/etc/gw/../gw/krl/revoked_keys'],
+    ['SSH_KRL_FILE', '/etc/gw/krl/\nrevoked'],
     ['SSH_KEYGEN_PATH', 'ssh-keygen'],
   ])('refuses %s = %p without echoing it', (setting, value) => {
     const env = { ...full(), [setting]: value };
