@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ExecutionContext } from '@nestjs/common';
 import { InternalServiceGuard, tokenMatches } from './internal-service.guard';
+import { createTrustedProxyMiddleware } from '../auth/guards/trusted-proxy';
 import type { SessionConfig } from './session-config';
 
 const TOKEN = 'T'.repeat(40);
@@ -66,6 +67,56 @@ describe('internal service guard', () => {
         statusOf(() => guard.canActivate(context(peer, `Bearer ${TOKEN}`))),
       ).toBe(401);
     }
+  });
+
+  it('refuses a request that came through the proxy, even with the right token and a loopback peer (401)', () => {
+    const proxyToken = 'ab12'.repeat(16);
+    const request = {
+      rawHeaders: [
+        'X-GW-Proxy-Token',
+        proxyToken,
+        'X-GW-Client-IP',
+        '10.10.10.1',
+      ],
+      headers: {
+        'x-gw-proxy-token': proxyToken,
+        'x-gw-client-ip': '10.10.10.1',
+        authorization: `Bearer ${TOKEN}`,
+      },
+      socket: { remoteAddress: '127.0.0.1' },
+    };
+    let passed = false;
+    createTrustedProxyMiddleware({
+      tokenDigest: createHash('sha256').update(proxyToken).digest(),
+    })(request as never, {} as never, () => {
+      passed = true;
+    });
+    expect(passed).toBe(true);
+    const proxiedContext = {
+      switchToHttp: () => ({ getRequest: () => request }),
+    } as unknown as ExecutionContext;
+    expect(
+      statusOf(() =>
+        new InternalServiceGuard(config).canActivate(proxiedContext),
+      ),
+    ).toBe(401);
+  });
+
+  it('a direct caller with forged proxy headers is still a plain loopback caller', () => {
+    const guard = new InternalServiceGuard(config);
+    const forged = {
+      switchToHttp: () => ({
+        getRequest: () => ({
+          rawHeaders: ['X-GW-Client-IP', '10.10.10.1'],
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: {
+            'x-gw-client-ip': '10.10.10.1',
+            authorization: `Bearer ${TOKEN}`,
+          },
+        }),
+      }),
+    } as unknown as ExecutionContext;
+    expect(guard.canActivate(forged)).toBe(true);
   });
 
   it('fails closed (503) when the feature is not configured', () => {

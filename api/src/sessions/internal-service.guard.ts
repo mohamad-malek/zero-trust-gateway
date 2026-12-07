@@ -3,7 +3,8 @@
  *
  * Two independent checks, both required:
  *   1. The TCP peer is a loopback address (the API also binds only to
- *      127.0.0.1; this is a second layer). Forwarding headers are ignored.
+ *      127.0.0.1; this is a second layer). Forwarding headers are ignored,
+ *      and a request that came through the reverse proxy is refused.
  *   2. The request carries `Authorization: Bearer <token>` whose SHA-256
  *      digest equals the configured digest (constant-time comparison). The
  *      token is a random secret readable only by the gateway shell's
@@ -21,6 +22,7 @@ import {
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Request } from 'express';
 import { authRequired } from '../auth/auth-errors';
+import { proxiedClientAddress } from '../auth/guards/trusted-proxy';
 import { accessUnavailable } from '../access/access-errors';
 import { SESSION_CONFIG, type SessionConfig } from './session-config';
 
@@ -50,6 +52,10 @@ export class InternalServiceGuard implements CanActivate {
       throw accessUnavailable();
     }
     const request = context.switchToHttp().getRequest<Request>();
+    // A request that came through the reverse proxy is never internal.
+    if (proxiedClientAddress(request) !== undefined) {
+      throw authRequired();
+    }
     const peer = request.socket.remoteAddress;
     if (peer === undefined || !LOOPBACK.has(peer)) {
       throw authRequired();

@@ -3,6 +3,7 @@ import {
   DEFAULT_PORT,
   LOOPBACK_HOST,
   loadAppConfig,
+  loadTrustedProxyConfig,
 } from './app-config';
 
 describe('loadAppConfig', () => {
@@ -97,4 +98,54 @@ describe('loadAppConfig', () => {
       );
     });
   });
+});
+
+describe('loadTrustedProxyConfig', () => {
+  const DIGEST = 'a'.repeat(64);
+
+  it('is null (optional direct mode) only when GW_PROXY_TOKEN_SHA256 is unset', () => {
+    expect(loadTrustedProxyConfig({})).toBeNull();
+    expect(
+      loadTrustedProxyConfig({ GW_PROXY_TOKEN_SHA256: undefined }),
+    ).toBeNull();
+  });
+
+  it('refuses an explicitly empty GW_PROXY_TOKEN_SHA256 (invalid, not unset)', () => {
+    expect(() => loadTrustedProxyConfig({ GW_PROXY_TOKEN_SHA256: '' })).toThrow(
+      ConfigValidationError,
+    );
+  });
+
+  it('returns a frozen 32-byte digest for 64 hex characters', () => {
+    for (const value of [DIGEST, DIGEST.toUpperCase()]) {
+      const config = loadTrustedProxyConfig({ GW_PROXY_TOKEN_SHA256: value });
+      expect(config?.tokenDigest).toHaveLength(32);
+      expect(Object.isFrozen(config)).toBe(true);
+    }
+  });
+
+  it.each([
+    ['too short', 'a'.repeat(63)],
+    ['too long', 'a'.repeat(65)],
+    ['not hex', 'g'.repeat(64)],
+    ['whitespace', ` ${DIGEST}`],
+    ['trailing newline', `${DIGEST}\n`],
+    ['the secret itself', 'x'.repeat(40)],
+    ['0x prefix', `0x${'a'.repeat(62)}`],
+  ])(
+    'refuses %s with a fixed message that never echoes the value',
+    (_n, value) => {
+      let caught: unknown;
+      try {
+        loadTrustedProxyConfig({ GW_PROXY_TOKEN_SHA256: value });
+      } catch (error: unknown) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ConfigValidationError);
+      expect((caught as ConfigValidationError).setting).toBe(
+        'GW_PROXY_TOKEN_SHA256',
+      );
+      expect((caught as Error).message).not.toContain(value.trim());
+    },
+  );
 });

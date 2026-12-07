@@ -24,7 +24,7 @@ export interface AppConfig {
 }
 
 /** Configuration settings that can fail validation. */
-export type ConfigSetting = 'PORT' | 'HOST';
+export type ConfigSetting = 'PORT' | 'HOST' | 'GW_PROXY_TOKEN_SHA256';
 
 /**
  * Fixed, safe descriptions of each validation rule. They never contain
@@ -34,6 +34,8 @@ export const CONFIG_ERROR_MESSAGES: Readonly<Record<ConfigSetting, string>> =
   Object.freeze({
     PORT: `PORT must be a whole number from ${MIN_PORT} to ${MAX_PORT}`,
     HOST: `HOST must be ${LOOPBACK_HOST}; non-loopback binding is not allowed`,
+    GW_PROXY_TOKEN_SHA256:
+      'GW_PROXY_TOKEN_SHA256 must be a SHA-256 digest of 64 hexadecimal characters',
   });
 
 /** Raised when a configuration value is invalid. */
@@ -79,4 +81,32 @@ export function loadAppConfig(env: EnvSource): AppConfig {
     host: parseHost(env['HOST']),
     port: parsePort(env['PORT']),
   });
+}
+
+export interface TrustedProxyConfig {
+  /** SHA-256 digest of the token that the local reverse proxy sends. */
+  readonly tokenDigest: Buffer;
+}
+
+/**
+ * Optional trusted reverse proxy (nginx on this host). GW_PROXY_TOKEN_SHA256
+ * is the SHA-256 (64 hex characters) of the secret that nginx sends in
+ * X-GW-Proxy-Token; the API never holds the secret itself. Unset means "no
+ * trusted proxy" (optional direct mode): every forwarding header is ignored
+ * and the TCP peer is the client address. A variable that is set, even to
+ * an empty string, must be a digest: an empty value is a mistake that must
+ * not silently switch the proxy off.
+ * @throws ConfigValidationError if the value is set but not a digest.
+ */
+export function loadTrustedProxyConfig(
+  env: EnvSource,
+): TrustedProxyConfig | null {
+  const raw = env['GW_PROXY_TOKEN_SHA256'];
+  if (raw === undefined) {
+    return null;
+  }
+  if (!/^[0-9a-fA-F]{64}$/.test(raw)) {
+    throw new ConfigValidationError('GW_PROXY_TOKEN_SHA256');
+  }
+  return Object.freeze({ tokenDigest: Buffer.from(raw, 'hex') });
 }

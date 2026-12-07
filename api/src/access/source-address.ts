@@ -6,11 +6,10 @@
  * Forwarding headers (X-Forwarded-For, X-Real-IP, Forwarded) are NEVER
  * read: a client cannot choose the address that is recorded.
  *
- * The API listens on loopback only. When the planned TLS reverse proxy is
- * added in front of it, every request will come from the proxy's address;
- * using the client's real address will then need an explicit trusted-proxy
- * setting (only the proxy's own peer address may supply it). Until then the
- * recorded address is the direct peer.
+ * The API listens on loopback only. Behind the local nginx, the address is
+ * the one nginx supplies in X-GW-Client-IP, trusted only for a request that
+ * carries the valid proxy token (auth/guards/trusted-proxy.ts); every other
+ * caller is recorded as its direct peer.
  *
  * The value must be a single IPv4 or IPv6 host address that PostgreSQL's
  * INET type stores as one host (/32 or /128). Anything else (no address,
