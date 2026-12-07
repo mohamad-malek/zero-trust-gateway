@@ -2,11 +2,11 @@
  * Per-source request throttle for the unauthenticated credential endpoints
  * (login, MFA enrollment and MFA verification).
  *
- * - The source is the TCP peer address of the connection. Forwarding
+ * - The source is the TCP peer address of the connection, or, for a request
+ *   that carries the valid proxy token, the client address the local
+ *   reverse proxy supplied (auth/guards/trusted-proxy.ts). Forwarding
  *   headers such as X-Forwarded-For are never read, so a client cannot pick
- *   its own source. Behind the planned local reverse proxy every request
- *   would share the proxy's address; a trusted-proxy setting must be added
- *   together with the proxy.
+ *   its own source.
  * - Fixed window per source; every attempt counts (valid or not).
  * - Memory is bounded: at most `maxSources` entries. When full, expired
  *   entries are removed first, then the oldest entry.

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { Server } from 'node:net';
@@ -106,6 +107,39 @@ describe('Compiled application process (e2e)', () => {
     });
   });
 
+  describe('trusted proxy digest in the compiled application', () => {
+    it('is applied by main.ts: right token trusted, wrong token refused', async () => {
+      const proxyToken = 'cd34'.repeat(16);
+      const port = await getFreeLoopbackPort();
+      const proc = start({
+        PORT: String(port),
+        GW_PROXY_TOKEN_SHA256: createHash('sha256')
+          .update(proxyToken)
+          .digest('hex'),
+      });
+      await waitForOutput(proc, `Listening on http://127.0.0.1:${port}`);
+      const url = `http://127.0.0.1:${port}/api/v1/health`;
+      const good = await fetch(url, {
+        headers: {
+          'X-GW-Proxy-Token': proxyToken,
+          'X-GW-Client-IP': '10.10.10.1',
+        },
+      });
+      const wrong = await fetch(url, {
+        headers: {
+          'X-GW-Proxy-Token': 'ab12'.repeat(16),
+          'X-GW-Client-IP': '10.10.10.1',
+        },
+      });
+      const noIp = await fetch(url, {
+        headers: { 'X-GW-Proxy-Token': proxyToken },
+      });
+
+      expect([good.status, wrong.status, noIp.status]).toEqual([200, 401, 400]);
+      expect(proc.output()).not.toContain(proxyToken);
+    });
+  });
+
   describe('startup failure exits non-zero without listening', () => {
     async function expectStartupFailure(
       env: Record<string, string>,
@@ -139,6 +173,27 @@ describe('Compiled application process (e2e)', () => {
         );
       },
     );
+
+    it.each([
+      '',
+      'a'.repeat(63),
+      'g'.repeat(64),
+      `${'a'.repeat(64)}\n`,
+      'SENTINEL_PROXY_SECRET_not_a_digest',
+    ])('malformed GW_PROXY_TOKEN_SHA256=%j', async (value) => {
+      const proc = start({
+        GW_PROXY_TOKEN_SHA256: value,
+        PORT: String(await getFreeLoopbackPort()),
+      });
+      const result = await waitForExit(proc);
+
+      expect(result).toEqual({ code: 1, signal: null });
+      expect(proc.output()).toMatch(
+        /Invalid configuration: GW_PROXY_TOKEN_SHA256 must be a SHA-256 digest of 64 hexadecimal characters/,
+      );
+      expect(proc.output()).not.toContain('Listening on');
+      expect(proc.output()).not.toContain('SENTINEL_PROXY_SECRET');
+    });
 
     it('port already in use: safe message, Nest internal error withheld', async () => {
       const blocker: Server = createServer();

@@ -3,7 +3,7 @@ import { Logger } from '@nestjs/common';
 import { startApp } from './bootstrap';
 import { SafeConsoleLogger } from './common/safe-console-logger';
 import { describeStartupError } from './common/startup-error';
-import { loadAppConfig } from './config/app-config';
+import { loadAppConfig, loadTrustedProxyConfig } from './config/app-config';
 
 const LOG_CONTEXT = 'Bootstrap';
 
@@ -16,7 +16,8 @@ async function main(): Promise<void> {
   // Validate configuration first, so an invalid value never results in a
   // running listener.
   const config = loadAppConfig(process.env);
-  await startApp(config, { logger });
+  const trustedProxy = loadTrustedProxyConfig(process.env);
+  await startApp(config, { logger, trustedProxy });
   logger.log(`Listening on http://${config.host}:${config.port}`, LOG_CONTEXT);
 }
 
