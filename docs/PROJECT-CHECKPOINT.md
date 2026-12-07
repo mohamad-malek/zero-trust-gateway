@@ -77,7 +77,7 @@
 - **Limitations:**
   - **No SSH login was tested** (no `sshd` in the sandbox). Real `sshd` enforcement (`TrustedUserCAKeys`, `RevokedKeys`, `force-command`, the lockdown) must be verified at **Gate G** integration, before normal Gateway SSH is enabled.
   - **Not deployed:** the live CA custody (agent, socket permissions, operator unlock), the Gateway `sshd` configuration, the initial KRL and `/usr/bin/flock` availability.
-  - **Recovery** is manual and an outage for users (not for maintenance). KRL entries made outside the API after the base was written must be re-added by hand. A locked-down KRL must never be copied to the targets.
+  - **Recovery** is manual and an outage for users (not for maintenance). KRL entries made outside the API after the base was written must be re-added by hand **and verified before the user SSH isolation is lifted** (corrected order, G5-2; procedure in `api/README.md`, "KRL recovery", steps 7 and 8). A locked-down KRL must never be copied to the targets.
   - **Unpublished revocations:** a committed revocation whose KRL publication failed is effective only in the database until the revocation is repeated (at most 15 minutes of certificate validity).
   - **Other:**
     - revocation does not end open sessions;
@@ -107,10 +107,40 @@
 - **Limitations (accepted for the MVP, listed in ADR-018):**
   - **No `sshd`, `sudo` or real second connection was available:** SSH login, the `SSH_USER_AUTH` format and path, sudo `env_keep` and `use_pty`, host-key mismatch rejection (checked only at configuration level with `ssh -G`), target-side `source-address` enforcement and the real orphan behaviour are untested. The relay was tested with fake `ssh` scripts.
   - Revoking a certificate does not end an open session. A `SIGKILL` of the session stage leaves a `LIVE` row and a key on disk (no reaper); the open connection ends at the deadline plus 5 s, not at once. A certificate opens one session. No terminal resize on the second hop.
-**Gate F (CLI) — IMPLEMENTED, pending review.** The owner approved Node.js 24, TypeScript and Commander. `gw login` uses the existing LDAP/TOTP API and saves an origin-bound JWT with mode `0600`. `gw connect` resolves the authorized target, makes a fresh temporary Ed25519 key, submits one request, verifies the returned certificate against the key and request, then connects to the forced Gateway shell with strict host-key checking. The CLI preserves exit codes 0, 2, 3 and 4. [CLI setup and deferred commands](../cli/README.md)
+
+**Gate F (CLI) — merged** through PR #7 at `eaf25b9359214c764e6ac9958793eac2f3b011bf` (feature commit `8cae4fc`). The notes below are the pre-merge record. The owner approved Node.js 24, TypeScript and Commander. `gw login` uses the existing LDAP/TOTP API and saves an origin-bound JWT with mode `0600`. `gw connect` resolves the authorized target, makes a fresh temporary Ed25519 key, submits one request, verifies the returned certificate against the key and request, then connects to the forced Gateway shell with strict host-key checking. The CLI preserves exit codes 0, 2, 3 and 4. [CLI setup and deferred commands](../cli/README.md)
 
 - Local verification on Node.js `24.23.0` and npm `11.21.3`. A clean `npm ci`, type check and build passed. `npm test` passed 31/31 with zero skips. Tests used a loopback HTTPS API fixture, a pseudo-terminal, temporary OpenSSH certificates and a simulated successful session. Real OpenSSH was exercised for local negotiation failure and signal cleanup. Both the production and full dependency audits reported zero vulnerabilities.
-- The CLI-only GitHub Actions workflow is ready for the branch or PR. Gate G still requires the workstation HTTPS endpoint and its CA, an independently trusted Gateway host key, and the live LDAP and two-hop SSH tests. Gate F changes are local and unstaged.
+- Gate G still requires the workstation HTTPS endpoint and its CA, an independently trusted Gateway host key, and the live LDAP and two-hop SSH tests.
+
+**Gate G (lab integration) — IN PROGRESS.** Main is `1c8746b947dd1dc79ead5b6792846620dfb67b3e` (trusted proxy, PR #8). The owner reported G0–G4 complete and verified: PostgreSQL and FreeIPA integration, backend deployment, nginx HTTPS and trusted proxy security tests, audit integrity (18 verified entries), SSH CA agent signing and failure without the CA, Zorin hostname resolution and strict HTTPS.
+
+**G5-1 (provenance spike) — VERIFIED and CLOSED** (owner-run on the Gateway, temporary account, rolled back). Without a terminal the PAM hook, the forced command and `sudo` shared audit session ID 170; with a terminal they shared 172. The certificate hashes matched. The hook ran as root, twice per session with identical data. Rollback was verified, a fresh maintenance login worked and all services stayed active.
+
+**G5-2 (SSH authentication provenance) — APPROVED by the independent review (Codex), not yet committed or deployed.** Branch `feature/ssh-auth-provenance` from `1c8746b`. [ADR-019](architecture-decisions.md) · [Authentication provenance](../gw-shell/README.md#authentication-provenance) · [Deploying the PAM change](../gw-shell/README.md#deploying-the-pam-change)
+
+- **Problem fixed:** a gateway user could start the session stage directly through `sudo` with a copied public certificate, with no private key. The API cannot check possession.
+- **Fix:** an `optional` `pam_exec` session hook (root, `gw-users` only) writes `/run/gw-auth/<audit session id>` (`0440 root:gwshell`) with the audit session ID, login UID, account and the certificate from `SSH_AUTH_INFO_0`. The session stage requires a matching record for its own `/proc/self/sessionid` and `loginuid` before it reads the token, calls the API or starts `ssh`. Records are atomic and never overwritten; identical duplicate hook calls keep the first record; a conflicting call rejects the session; the record is removed at session close and accepted for at most 60 s. The launchers now use `/opt/gw/node/bin/node`. The API, the sudo rule, the database and the dependencies are unchanged.
+- **Trust boundary:** the binding is to the login session, not to one process. Any process in an authenticated gateway session can use that session's certificate, and only that one, within 60 s. `ForceCommand` limits which processes exist there.
+- **Review findings fixed (four rounds):**
+  - the root hook inherits the PAM environment before `env -i`, at `open_session` and `close_session`, for every SSH account. The rule is `user_readenv=0` on every `pam_env` line, checked by `gw-shell/tools/check-sshd-pam` (strict allowlist for this Gateway; directory links and paths with newlines refused);
+  - activation and rollback: `gw-shell/tools/gw-pam` changes only `/etc/pam.d/sshd`, by one rename, under one root-owned lock shared with the timed rollback, with a recorded state. Unsafe settings are never restored while a hook line remains;
+  - one KRL path everywhere: `/etc/gw/krl/revoked_keys`;
+  - KRL initialization: `gw-shell/tools/init-krl` runs only as `gwapi` and publishes atomically without overwriting. **Never run it on the existing Gateway;**
+  - KRL recovery: manual revocations are restored and verified before user SSH is re-enabled.
+- **Reviewed tool hashes (SHA-256):**
+  - `check-sshd-pam` `5bedfe5365d5e33be0f73b157a482e1ba53672f09efe7c8d2fa8a0f53c475ce9`
+  - `gw-pam` `be4b033f07661c5bddbd05f1db68241e55e9f74082c4b5d47642336e159af547`
+  - `init-krl` `bb2bcd6712a2db4242601e4c92a94b9e9151bf9e41f5090e62cc04b91e76ccb2`
+- **Evidence (local working tree, Node.js 24.23.0, final run):**
+  - `lint`, `typecheck`, `format:check` exit 0;
+  - `npm test` 993/993 (54 suites); `npm run test:e2e` 285/285 (12 suites);
+  - PAM tests also pass with strict POSIX `awk` (77/77);
+  - mutation checks: removing the provenance gate, the lock, the other-files guard, the no-overwrite publish, the directory-link refusal, the root refusal, the newline handling or the argument check each made the intended tests fail;
+  - owner-run database regression: 37/37 in 11.544 s on the local disposable `zt_test`, branch `feature/ssh-auth-provenance` at `1c8746b`, marker `G5-2-DB-REGRESSION-OK`. No runtime API code changed after it;
+  - owner-run Gateway PAM preflight with the **final** checker (`G5-2-PAM-PREFLIGHT-V3-END`, read-only): local and remote SHA-256 matched (`5bedfe5365d5e33be0f73b157a482e1ba53672f09efe7c8d2fa8a0f53c475ce9`); exactly the three expected `pam_env` diagnostics; 2 `pam_env` lines, 0 hook lines; exit 1, as expected before activation. Confirmed by the independent review. (An earlier run with a previous checker version, `G5-2-PAM-PREFLIGHT-END`, gave the same three diagnostics.)
+  - intended change set: 25 files (13 modified, 12 new).
+- **Not verified:** nothing here has run on the real PAM, `sshd` or `sudo` stack, except the G5-1 spike.
 
 **Step 75B (documentation only, committed as `ae7d326`):** The shared documentation set was applied with a backup outside the repository (`~/sna12-backups/step75b-docs-20261204-115617/`), then corrected after owner and ChatGPT review: the accidental character in the ADR file was removed, planned final ports from reference section 4.2 were added to the IP plan, the CLI technology was documented, and the remaining reference automation requirements were listed in [phase status](phase1-status.md). No infrastructure, VM, SSH, firewall or database change was made. Private reference material is kept outside Git at `~/sna12-project-reference/`.
 
@@ -124,7 +154,7 @@
 - Current lab SSH, firewall, TLS reload and Ansible convergence verified. See [phase status](phase1-status.md) and [ADRs](architecture-decisions.md) for evidence and constraints.
 - Fresh Vagrant deployment, full initial bootstrap, change-path safety and recovery remain open.
 - Outstanding infrastructure work includes the final port policy (reference section 4.2), target services, Ansible `gateway`/`target`/`workstation` roles, `site.yml`/`teardown.yml`, `Makefile` and Ansible Vault.
-- The merged API foundation uses NestJS 11.2.12 and Node.js 24.23.0, with a loopback-only `127.0.0.1` listener, global prefix `/api/v1` and liveness endpoint `GET /api/v1/health`. Gates A through E are merged. Gate F is pending owner review and CI. [ADR-013](architecture-decisions.md)
+- The merged API foundation uses NestJS 11.2.12 and Node.js 24.23.0, with a loopback-only `127.0.0.1` listener, global prefix `/api/v1` and liveness endpoint `GET /api/v1/health`. Gates A through F and the trusted proxy are merged (main `1c8746b`). Gate G is in progress; G5-2 is approved and awaiting the owner's commit. [ADR-013](architecture-decisions.md)
 
 ## Tracked requirements raised by Step 77
 
@@ -138,13 +168,30 @@
 
 ## Next actions
 
-1. Review Gate F and its local test evidence. After owner approval, commit and open a PR, then verify CLI CI on the agreed revision before closing the milestone.
-2. Gate G integration (before normal Gateway SSH is enabled):
+1. G5-2: owner commit, PR and CI on `feature/ssh-auth-provenance` (the Gateway PAM preflight with the final checker is already done).
+2. G5 live acceptance tests (each step approved separately, maintenance access kept, `DenyGroups gw-users` until the negative tests pass):
+   - install the launchers, the compiled files and `/opt/gw/tools` root-owned with checksums; accounts, tmpfiles, token and the two `api.env` values; sudoers checked with `visudo -cf`;
+   - `gw-pam activate`, a new maintenance login, `commit`; the timer rolls back without a commit; a connection opened before activation runs no hook; one opened while active still runs it safely at logout after a rollback;
+   - canary: a `~/.pam_environment` marker and a client `LC_*` variable are absent from the hook's environment at open and close;
+   - the record holds the right login UID and is removed at logout; users cannot list, read or write `/run/gw-auth`; a maintenance login creates no record;
+   - direct `sudo` to the session stage from outside the user's own SSH login, with a real unused certificate, is refused with no grant check in the API audit; a certificate other than the session's and a forged `SSH_USER_AUTH` are refused;
+   - the existing KRL is unchanged (same checksum); `SSH_KRL_FILE` and `RevokedKeys` name `/etc/gw/krl/revoked_keys`;
+   - target accounts and `hop2:` principals on web01 first, with the host key collected over a trusted channel.
+3. Gate G integration (before normal Gateway SSH is enabled):
    - verify the workstation HTTPS API endpoint, trusted CA and Gateway host key, then exercise `gw login` and `gw connect db01 --reason "check slow queries"` on the approved lab setup;
    - deploy the CA custody, the Gateway `sshd` configuration and the initial KRL with an approved operation and recovery plan;
    - verify real `sshd` enforcement: certificate login, `force-command`, revoked certificates refused, lockdown refusing user certificates while maintenance access works, and the independent user-SSH isolation used during KRL recovery;
    - verify the gateway shell on the real stack (list in `gw-shell/README.md`): `SSH_USER_AUTH` provenance, the sudo restrictions and `env_keep`, direct-invocation refusal, scp/sftp/forwarding refusal, the real second hop (host-key mismatch refused, `source-address` enforced by the target, `hop2:<user>` mapping), and orphan ssh handling when the session or front stage is killed.
-3. Plan and approve applying migration 4 to `zt_dev`, then the lab IDP database change, with an operation and recovery plan.
-4. Live FreeIPA verification of the authentication prerequisites listed above.
+4. Plan and approve applying migration 4 to `zt_dev`, then the lab IDP database change, with an operation and recovery plan.
+5. Live FreeIPA verification of the authentication prerequisites listed above.
+
+## Future Work (optional, not required for Phase 2)
+
+- `gw-pam`: clearer report when the rollback cannot take the lock in time (deferred by the review); check the directories above `/opt/gw/tools` too.
+- Remove the `--test-root` test option from `check-sshd-pam` and `gw-pam`, as was done for `init-krl`.
+- `api/.env.example` shows the CA agent socket as `/run/zt-gateway/ca-agent/agent.sock`; the deployed socket is `/run/zt-gateway/agent.sock`.
+- Separate SSH CAs for Gateway users and Ansible maintenance.
+- A reaper for stale `LIVE` sessions; ending open sessions on revocation; terminal resize on the second hop.
+- Smaller items: systemd syscall filters for the units, HSTS, a CA agent key lifetime, disabling FreeIPA anonymous user reads, FreeIPA lockout interaction, an admin provisioning command, a Unix socket for the trusted proxy.
 
 The private cumulative `SNA-12-CHECKPOINT.md`, Technical Study Report, original reference and full implementation conversation contain more detail. This repository handoff is intentionally concise; do not publish private transcripts or secrets. Historical entries in the cumulative checkpoint are not current instructions. Update this file after verified milestones.

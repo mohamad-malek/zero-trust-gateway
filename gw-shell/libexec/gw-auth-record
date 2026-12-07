@@ -1,0 +1,30 @@
+#!/bin/sh
+# PAM session hook (/opt/gw/libexec/gw-auth-record), run by pam_exec inside
+# sshd as root: records what sshd authenticated for a gateway user's login
+# session (see examples/pam-sshd-gw.conf). Every other account leaves here
+# without doing anything, so maintenance logins do not depend on it.
+PATH=/usr/bin:/bin
+case "${PAM_TYPE-}" in
+  open_session | close_session) ;;
+  *) exit 0 ;;
+esac
+case "${PAM_USER-}" in
+  '' | -*) exit 0 ;;
+esac
+groups=$(/usr/bin/id -nG -- "$PAM_USER") || exit 0
+case " $groups " in
+  *" gw-users "*) ;;
+  *) exit 0 ;;
+esac
+uid=$(/usr/bin/id -u -- "$PAM_USER") || exit 1
+# Node gets only the values below. This does NOT protect this shell itself,
+# which has already started with the whole PAM environment: that environment
+# must hold no user-controlled variable, which requires user_readenv=0 on
+# every pam_env line (../tools/check-sshd-pam).
+exec /usr/bin/env -i \
+  PATH=/usr/bin:/bin \
+  PAM_TYPE="$PAM_TYPE" \
+  PAM_USER="$PAM_USER" \
+  GW_PAM_UID="$uid" \
+  SSH_AUTH_INFO_0="${SSH_AUTH_INFO_0-}" \
+  /opt/gw/node/bin/node /opt/gw/lib/gw-shell/record-main.js

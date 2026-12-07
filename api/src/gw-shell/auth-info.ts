@@ -5,17 +5,20 @@
  * signature, the CA signature, the principals and the revocation list, it
  * writes the credential it accepted to a private temporary file and sets
  * SSH_USER_AUTH to that file's path in the session environment. The client
- * cannot set this variable (sshd overwrites it; AcceptEnv is not used) and
- * cannot write the file (it is created as the session's own account, mode
- * 0600, by sshd). Nothing from the access request, the command line or
- * any client-chosen environment variable is used to identify the caller.
+ * cannot set this variable at login (sshd sets it; AcceptEnv is not used).
+ * Nothing from the access request or the command line is used to identify
+ * the caller.
+ *
+ * This is NOT proof by itself: the file belongs to the session's account, and
+ * any code of that account can write one and set the variable. The proof is
+ * the root-owned session record, which the session stage compares with the
+ * certificate found here (session-record.ts).
  *
  * Defence in depth: the file must be a regular file at an sshd-style path,
  * opened without following links, owned by the current user, not accessible
  * to anyone else, and small; it must hold exactly one line, a "publickey"
  * line with an ssh-ed25519 certificate. The API then verifies that
- * certificate's CA signature itself and binds it to the database, so a
- * forged file cannot name a certificate that was never issued.
+ * certificate's CA signature itself and binds it to the database.
  *
  * The file location and format are those of OpenSSH 8 to 10; they must be
  * confirmed against the real sshd at integration (Gate G). Anything that

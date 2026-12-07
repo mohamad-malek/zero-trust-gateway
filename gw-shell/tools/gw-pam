@@ -1,0 +1,191 @@
+#!/bin/sh
+# The one change to /etc/pam.d/sshd, with its rollback. Install root-owned in
+# /opt/gw/tools next to check-sshd-pam.
+#
+#   gw-pam activate            prepare, verify, arm the rollback, install
+#   gw-pam commit              keep it (after a NEW maintenance login worked)
+#   gw-pam rollback [--timer]  undo (--timer does nothing once committed)
+#
+# One root-owned lock serializes all three, the timer included, and
+# /var/lib/gw-pam/state records where the transaction is: activating, active,
+# committed, rolled-back or failed.
+#
+# Only /etc/pam.d/sshd is changed, always by ONE rename: user_readenv=0 and
+# the hook line appear together and disappear together. The old settings
+# (which may read a user's environment file) are never restored while any
+# hook line would remain. If a step fails, what stays is the safe version.
+#
+# --test-root DIR UID as the first argument is for the tests.
+PATH=/usr/bin:/bin
+LC_ALL=C
+export PATH LC_ALL
+umask 077
+
+die() {
+  echo "gw-pam: $*" >&2
+  exit 1
+}
+
+root='' owner=0
+if [ "${1-}" = '--test-root' ]; then
+  root=$(readlink -e -- "$2") || die "no such test root"
+  owner=$3
+  shift 3
+fi
+self=$(readlink -e -- "$0") || die "cannot find myself"
+tools=${self%/*}
+for p in "$self" "$tools" "$tools/check-sshd-pam"; do
+  info=$(stat -c '%u %a' -- "$p") || die "cannot inspect $p"
+  [ "${info% *}" = "$owner" ] && [ $((0${info#* } & 022)) -eq 0 ] ||
+    die "$p must be root-owned and not writable by others (the timer runs it)"
+done
+[ "$(id -u)" = "$owner" ] || die "run as root"
+
+pam=$root/etc/pam.d/sshd
+dir=$root/var/lib/gw-pam
+mkdir -p -m 700 -- "$dir" || die "cannot create $dir"
+[ "$(stat -c '%u %a' -- "$dir")" = "$owner 700" ] ||
+  die "$dir must be root-owned, mode 0700"
+exec 9>"$dir/lock" || die "cannot open the lock"
+flock -x -w 120 9 || die "another gw-pam operation holds the lock"
+
+check() {
+  if [ -n "$root" ]; then
+    /bin/sh "$tools/check-sshd-pam" --test-root "$root" "$owner" "$@" 9>&-
+  else
+    /bin/sh "$tools/check-sshd-pam" "$@" 9>&-
+  fi
+}
+
+state() {
+  cat -- "$dir/state" 2>/dev/null || echo none
+}
+
+set_state() {
+  printf '%s\n' "$1" >"$dir/state.new" && mv -f -- "$dir/state.new" "$dir/state" ||
+    die "cannot record the state $1"
+}
+
+arm() {
+  set -- --unit=gw-pam-rollback --collect --on-active=10min /bin/sh "$self"
+  [ -z "$root" ] || set -- "$@" --test-root "$root" "$owner"
+  "$root/usr/bin/systemd-run" "$@" rollback --timer 9>&-
+}
+
+disarm() {
+  "$root/usr/bin/systemctl" stop gw-pam-rollback.timer 9>&- 2>/dev/null || :
+}
+
+HOOK='^[^#]*gw-auth-record'
+
+# Files under /etc/pam.d with a hook line; fails if that cannot be decided.
+hook_files() {
+  grep -Rls "$HOOK" "$root/etc/pam.d" # -R: linked files too
+  [ $? -le 1 ]
+}
+
+# Replaces the sshd file with a copy of $1 by one rename.
+install_pam() {
+  cp -- "$1" "$pam.gw-new" && chmod 644 -- "$pam.gw-new" &&
+    mv -fT -- "$pam.gw-new" "$pam" && return 0
+  rm -f -- "$pam.gw-new"
+  return 1
+}
+
+# 0 original restored; 2 hook gone but the file is not the saved original;
+# 1 failed, nothing unsafe was restored.
+restore() {
+  rm -f -- "$pam.gw-new"
+  files=$(hook_files) || return 1
+  # A hook line anywhere else would keep running: restore nothing.
+  [ -z "$files" ] || [ "$files" = "$pam" ] || return 1
+  if cmp -s -- "$pam" "$dir/sshd.active" && [ -f "$dir/sshd.orig" ] &&
+    ! grep -q "$HOOK" -- "$dir/sshd.orig"; then
+    install_pam "$dir/sshd.orig" || return 1
+  elif [ -n "$files" ]; then
+    # Not what this tool installed: only remove the hook (always safe).
+    sed "/$HOOK/d" "$pam" >"$dir/sshd.nohook" &&
+      install_pam "$dir/sshd.nohook" || return 1
+  fi
+  files=$(hook_files) && [ -z "$files" ] || return 1
+  cmp -s -- "$pam" "$dir/sshd.orig" || return 2
+}
+
+roll_back() {
+  restore
+  case $? in
+    0)
+      set_state rolled-back
+      echo "gw-pam: rolled back"
+      ;;
+    2)
+      set_state failed
+      die "the hook is gone, but $pam differs from the saved original: review it"
+      ;;
+    *)
+      set_state failed
+      die "ROLLBACK FAILED; no unsafe setting was restored. Use the VM console."
+      ;;
+  esac
+}
+
+case ${1-} in
+  activate)
+    case $(state) in
+      none | rolled-back) ;;
+      *) die "state is $(state): run commit or rollback first" ;;
+    esac
+    files=$(hook_files) && [ -z "$files" ] ||
+      die "a PAM file already has a hook line"
+    cp -- "$pam" "$dir/sshd.orig" || die "cannot save $pam"
+    sed -E \
+      -e '/^[[:space:]]*#/!{/pam_env\.so/{s/[[:space:]]+user_readenv=[^[:space:]#]*//g;s/pam_env\.so/pam_env.so user_readenv=0/}}' \
+      -e '/^session[[:space:]]+required[[:space:]]+pam_loginuid\.so/a session optional pam_exec.so quiet /opt/gw/libexec/gw-auth-record' \
+      "$dir/sshd.orig" >"$dir/sshd.active" || die "cannot prepare the change"
+    check --require-hook --sshd "$dir/sshd.active" ||
+      die "the prepared stack is not acceptable: nothing changed"
+    set_state activating
+    arm || {
+      set_state rolled-back
+      die "cannot arm the rollback timer: nothing changed"
+    }
+    # Still the file that was reviewed, then install and check what is there.
+    if cmp -s -- "$pam" "$dir/sshd.orig" && install_pam "$dir/sshd.active" &&
+      check --require-hook; then
+      set_state active
+      echo "gw-pam: active. Open a NEW maintenance login, then run commit within 10 minutes."
+    else
+      disarm
+      roll_back
+      die "activation failed and was rolled back"
+    fi
+    ;;
+  commit)
+    [ "$(state)" = active ] || die "state is $(state): nothing to commit"
+    cmp -s -- "$pam" "$dir/sshd.active" ||
+      die "$pam changed since activation: run rollback"
+    check --require-hook || die "the stack no longer passes: run rollback"
+    set_state committed
+    disarm
+    echo "gw-pam: committed"
+    ;;
+  rollback)
+    case $(state) in
+      committed)
+        if [ "${2-}" = '--timer' ]; then
+          echo "gw-pam: committed, the timer does nothing"
+          exit 0
+        fi
+        ;;
+      none | rolled-back)
+        if files=$(hook_files) && [ -z "$files" ]; then
+          echo "gw-pam: nothing to roll back"
+          exit 0
+        fi
+        ;;
+    esac
+    [ "${2-}" = '--timer' ] || disarm
+    roll_back
+    ;;
+  *) die "usage: gw-pam activate | commit | rollback" ;;
+esac

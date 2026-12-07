@@ -9,4 +9,4 @@ exec /usr/bin/env -i \
   GW_TARGET="${GW_TARGET-}" \
   GW_USER_CERT="${GW_USER_CERT-}" \
   TERM="${TERM-}" \
-  /usr/bin/node /opt/gw/lib/gw-shell/session-main.js
+  /opt/gw/node/bin/node /opt/gw/lib/gw-shell/session-main.js

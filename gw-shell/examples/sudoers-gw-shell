@@ -4,6 +4,11 @@
 # Members of gw-users may run exactly the session stage, as the service
 # account, without a password and WITHOUT arguments (the empty "" forbids
 # them). Only these variables survive from the caller's environment.
+#
+# A member can therefore start the session stage directly with any values.
+# The stage accepts the certificate only if it matches the root-owned record
+# of the caller's own sshd login session (pam-sshd-gw.conf); this rule is not
+# the proof of authentication.
 Defaults:%gw-users env_reset
 Defaults:%gw-users env_keep = "GW_TARGET GW_USER_CERT TERM"
 Defaults:%gw-users !lecture

@@ -1,0 +1,232 @@
+#!/bin/sh
+# Read-only check of the Gateway's sshd PAM configuration (Ubuntu 24.04).
+# It is NOT a PAM parser: it accepts only the plain forms below and fails on
+# everything else, including anything it cannot read.
+#
+#   check-sshd-pam [--require-hook] [--sshd FILE]
+#
+# Why: pam_exec starts the root authentication hook with the whole PAM
+# environment, at open_session and at close_session. Its shell reads that
+# environment before any cleaning, so nothing a user controls may enter it:
+#   - files: sshd and the four common-* files it may @include (one level);
+#     each of auth, account, password and session has an entry, so the
+#     /etc/pam.d/other fallback is never used;
+#   - lines: "type control module.so args" in lower-case, plain characters,
+#     reviewed modules only;
+#   - pam_env: only in sshd, only the options below, user_readenv=0 on every
+#     line; its sources hold nothing but PATH and locale variables;
+#   - every file read, and every directory in its path, is owned by root and
+#     not writable by group or others; only a file name may be a link, never a
+#     directory;
+#   - the only pam_exec line allowed is the hook, directly after
+#     pam_loginuid.so (--require-hook: it must be there).
+# --sshd checks a candidate in place of /etc/pam.d/sshd.
+# --test-root DIR UID reads under DIR with UID as the required owner (tests).
+PATH=/usr/bin:/bin
+LC_ALL=C
+export PATH LC_ALL
+
+require=0 sshd='' root='' owner=0 top=/
+nl='
+'
+usage() {
+  echo "FAIL: bad arguments"
+  exit 2
+}
+while [ $# -gt 0 ]; do
+  case $1 in
+    --require-hook)
+      require=1
+      shift
+      ;;
+    --sshd)
+      [ $# -ge 2 ] || usage
+      case $2 in *"$nl"*) usage ;; /*) sshd=$2 ;; *) usage ;; esac
+      shift 2
+      ;;
+    --test-root)
+      [ $# -ge 3 ] || usage
+      case $2 in *"$nl"*) usage ;; esac
+      root=$(readlink -e -- "$2") || usage
+      top=$root
+      owner=$3
+      shift 3
+      ;;
+    *) usage ;;
+  esac
+done
+pamd=$root/etc/pam.d
+[ -n "$sshd" ] || sshd=$pamd/sshd
+bad=0
+
+fail() {
+  echo "FAIL: $*"
+  bad=1
+}
+
+# $1 (not followed if it is a link): owned by root, not writable by others.
+owned() {
+  info=$(stat -c '%u %a' -- "$1") || {
+    fail "cannot inspect $1"
+    return
+  }
+  [ "${info% *}" = "$owner" ] || fail "$1 is not owned by root"
+  [ $((0${info#* } & 022)) -eq 0 ] || fail "$1 is writable by group or others"
+}
+
+# Directory $1 and every directory above it. A link to a directory is
+# refused, never followed: the directories it passes through on the way to
+# its target would not be inspected.
+protected_dirs() {
+  p=$1
+  while :; do
+    if [ -L "$p" ]; then
+      fail "$p is a link to a directory"
+      return
+    fi
+    owned "$p"
+    if [ "$p" = "$top" ] || [ "$p" = / ]; then return; fi
+    p=$(dirname -- "$p")
+  done
+}
+
+# A regular file. Its last name may be a link (a chain of them); every
+# directory component of every path on the way is checked. A path or link
+# target with a newline is refused: $(...) drops trailing newlines, so dirname
+# and readlink results would name a different file than the kernel follows.
+# Link targets are read byte for byte (the "." keeps trailing newlines).
+trusted_file() {
+  case $1 in *"$nl"*)
+    fail "path with a newline"
+    return 1
+    ;;
+  esac
+  real=$(readlink -e -- "$1") && [ -f "$real" ] && [ -r "$real" ] || {
+    fail "missing or unreadable: $1"
+    return 1
+  }
+  hop=$1
+  while :; do
+    protected_dirs "$(dirname -- "$hop")"
+    [ -L "$hop" ] || break
+    to=$(readlink -- "$hop" && echo .) || {
+      fail "cannot read the link $hop"
+      return 1
+    }
+    to=${to%.}
+    to=${to%"$nl"}
+    case $to in *"$nl"*)
+      fail "link target with a newline: $hop"
+      return 1
+      ;;
+    esac
+    case $to in
+      /*) hop=$to ;;
+      *) hop=$(dirname -- "$hop")/$to ;;
+    esac
+  done
+  owned "$hop"
+}
+
+for file in "$sshd" "$pamd/common-auth" "$pamd/common-account" \
+  "$pamd/common-session" "$pamd/common-password"; do
+  trusted_file "$file"
+done
+
+# What every pam_env line may read.
+if trusted_file "$root/etc/security/pam_env.conf" &&
+  grep -qvE '^[[:space:]]*(#.*)?$' "$root/etc/security/pam_env.conf"; then
+  fail "pam_env.conf has active entries"
+fi
+for file in "$root/etc/environment" "$root/etc/default/locale"; do
+  if trusted_file "$file" &&
+    grep -vE '^[[:space:]]*(#.*)?$' "$file" |
+    grep -qvE '^[[:space:]]*(export )?(PATH|LANG|LANGUAGE|LC_[A-Z_]+)=[^\\]*$'; then
+    fail "$file sets something other than PATH and locale variables"
+  fi
+done
+
+if [ "$require" = 1 ] &&
+  trusted_file "$root/opt/gw/libexec/gw-auth-record" &&
+  [ ! -x "$root/opt/gw/libexec/gw-auth-record" ]; then
+  fail "the hook launcher is not executable"
+fi
+
+/usr/bin/awk -v pamd="$pamd" -v sshd="$sshd" -v require="$require" '
+function fail(message) {
+  print "FAIL: " message
+  bad = 1
+}
+# top: 1 for the service file, the only one that may @include.
+function scan(file, top,   line, number, status, field, n, i, text, where,
+              type, module, found) {
+  while ((status = (getline line < file)) > 0) {
+    number++
+    where = file ":" number
+    if (line ~ /[\r\f\v]/ || line ~ /\\[ \t]*$/ || length(line) > 500) {
+      fail(where ": unsupported line")
+      continue
+    }
+    sub(/#.*/, "", line)
+    n = split(line, field)
+    if (n == 0) continue
+    text = field[1]
+    for (i = 2; i <= n; i++) text = text " " field[i]
+    if (top && text ~ /^@include common-(auth|account|session|password)$/) {
+      scan(pamd "/" field[2], 0)
+      continue
+    }
+    if (text !~ entry) {
+      fail(where ": unsupported or ambiguous PAM syntax")
+      continue
+    }
+    type = field[1]
+    i = 2
+    if (field[2] ~ /^\[/) while (field[i] !~ /\]$/) i++
+    module = field[++i]
+    seen[type] = 1
+    if (!index(reviewed, " " module " "))
+      fail(where ": module " module " has not been reviewed")
+    if (module == "pam_env.so") {
+      envlines++
+      if (!top) fail(where ": pam_env outside the sshd file")
+      found = 0
+      for (i++; i <= n; i++) {
+        if (field[i] == "user_readenv=0") found = 1
+        else if (field[i] !~ /^(readenv=[01]|envfile=\/etc\/(environment|default\/locale))$/)
+          fail(where ": pam_env option " field[i] " is not allowed")
+      }
+      if (!found) fail(where ": pam_env without user_readenv=0")
+    }
+    if (module == "pam_exec.so" || text ~ /gw-auth-record/) {
+      if (!top || text != hook)
+        fail(where ": only the documented hook line is allowed")
+      else {
+        hooks++
+        if (previous != "pam_loginuid.so")
+          fail(where ": hook is not directly after pam_loginuid.so")
+      }
+    }
+    if (type == "session") previous = module
+  }
+  if (status < 0) fail("cannot read " file)
+  close(file)
+}
+BEGIN {
+  control = "(required|requisite|sufficient|optional|\\[[a-z_]+=[a-z0-9_]+( [a-z_]+=[a-z0-9_]+)*\\])"
+  entry = "^(auth|account|password|session) " control " pam_[a-z0-9_]+\\.so( [A-Za-z0-9_/][A-Za-z0-9_=./-]*)*$"
+  reviewed = " pam_cap.so pam_deny.so pam_env.so pam_exec.so pam_keyinit.so pam_limits.so pam_loginuid.so pam_mail.so pam_motd.so pam_nologin.so pam_permit.so pam_selinux.so pam_systemd.so pam_umask.so pam_unix.so "
+  hook = "session optional pam_exec.so quiet /opt/gw/libexec/gw-auth-record"
+  scan(sshd, 1)
+  split("auth account password session", types, " ")
+  for (t = 1; t <= 4; t++)
+    if (!(types[t] in seen))
+      fail("no " types[t] " entry: /etc/pam.d/other would apply")
+  if (hooks > 1) fail("more than one hook line")
+  if (require == 1 && hooks == 0) fail("hook line is missing")
+  printf "pam_env lines: %d, hook lines: %d\n", envlines, hooks
+  exit bad
+}' || bad=1
+
+[ "$bad" = 0 ] && echo PASS
+exit "$bad"
