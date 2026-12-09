@@ -88,9 +88,7 @@ See the [actual frontend contracts](src/contracts.ts) and the [backend contract]
 
 ### Phase 2 acceptance
 
-Both feature branches start at `beb0bd85c6c6c51b4a2aecb9fe1446124be5c66d`, which includes the trusted proxy and SSH authentication provenance. The local Phase 2 checkout also has pending changes to `cli/src/ssh.ts`, `cli/test/gw.test.mjs`, `api/README.md` and `docs/PROJECT-CHECKPOINT.md`. Carry the accepted Phase 2 commit forward as the integration base. It must contain the OpenSSH `<key>-cert.pub` pairing fix with its CLI regression, the PostgreSQL `sna12_app` database-specific UTC setting requirement, and the final Gate G evidence.
-
-Use the owner-approved P09–P13 evidence outside Git. The working P09–P13 runner contains the stricter P13 evidence check, but its SHA-256 prefix `93eff33ca5f7` differs from the manifest pin `af6bed6443d6`. The older pinned copy lacks the stricter check. Resolve the run and pin before accepting P13. Confirm the Phase 2 acceptance record covers real two-hop SSH, target source-address enforcement, KRL enforcement and recovery, orphan handling, and the final SSH isolation policy.
+The integrated base is the owner-accepted Phase 2 commit `fce88267a2db4859c947f461a75f14aea1d96868`. It includes the OpenSSH `<key>-cert.pub` pairing fix and CLI regression, the PostgreSQL `sna12_app` database-specific UTC requirement, and final Gate G evidence. The owner accepted 12 of 13 packages and deferred the external USB backup. Retain the accepted SSH isolation policy and the P12 scope limitation. Use the final P09–P13 evidence and pin sets referenced by the accepted checkpoint. [Gate G closeout](../docs/PROJECT-CHECKPOINT.md)
 
 ### Local integration
 
@@ -120,3 +118,105 @@ Build the approved Dashboard revision with Node.js 24.23.0, `npm ci --ignore-scr
 1. If the Dashboard fails, restore the prior static release pointer and Nginx configuration. Run `nginx -t`, reload under the recovery plan, and verify the existing HTTPS API.
 2. If Phase 3 fails, retain or restore independent SSH isolation, then restore the previous API artifact, its matching shell closure and configuration. Restart through the accepted service procedure. Verify maintenance SSH and HTTPS health before reopening approved user access.
 3. Keep the additive migration, recording evidence, accepted runtime UTC setting and current KRL. The previous API ignores the new schema fields. Database restoration or KRL recovery follows a separate owner-approved recovery plan.
+
+### Command reference for an approved rollout
+
+Run these build commands on the approved build host from the integrated checkout, with Node.js 24.23.0. Use an empty release staging directory on that host.
+
+~~~bash
+release_id=$(git rev-parse --short=12 HEAD)
+stage=$(mktemp -d)
+(cd api && npm ci --ignore-scripts && npm run build)
+(cd cli && npm ci --ignore-scripts && npm run build)
+(cd dashboard && npm ci --ignore-scripts && npm run build)
+
+mkdir -p "$stage/api" "$stage/dashboard"
+cp -R api/dist "$stage/api/"
+cp -R dashboard/dist/. "$stage/dashboard/"
+closure=(
+  certificates/{certificate-profile,ssh-certificate,ssh-keygen,ssh-public-key}.js
+  gw-shell/{api-client,auth-info,ephemeral-key,front,record-main,recorder,session-main,session-record,session-runner,shell-config,ssh-args,target}.js
+  sessions/{session-config,target-name}.js
+)
+for file in "${closure[@]}"; do
+  install -D -m 0644 "api/dist/$file" "$stage/shell/$file"
+done
+awk '$2 == "/var/lib/gw" || $2 == "/var/lib/gw/recordings"' \
+  gw-shell/examples/tmpfiles-gw-shell.conf >"$stage/gw-recordings.conf"
+(cd "$stage" && find api shell dashboard gw-recordings.conf -type f -print0 \
+  | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS)
+~~~
+
+Transfer the stage and manifest through the approved release process. Use `STAGE` for the absolute path to the verified stage on the Gateway. Build the CLI for the approved workstation through the existing Phase 2 install procedure. Apply the migration after the database backup, from the integrated `api/` directory on the approved Gateway-reachable migration host. `MIGRATOR_ENV` is the approved settings file with the migration role and CA references.
+
+~~~bash
+ZT_ENV_FILE="$MIGRATOR_ENV" npm run db:migrate:status
+# Review the status before continuing. Expect only the reviewed Phase 3 migration pending.
+ZT_ENV_FILE="$MIGRATOR_ENV" npm run db:migrate:deploy
+ZT_ENV_FILE="$MIGRATOR_ENV" npm run db:migrate:status
+~~~
+
+Use the following Gateway commands after confirming maintenance access, user SSH isolation, no active user sessions, runtime UTC and the database backup. Set `release_id` to the same release ID as the build.
+
+~~~bash
+set -eu
+(cd "$STAGE" && sha256sum -c SHA256SUMS)
+sudo install -o root -g root -m 0644 "$STAGE/gw-recordings.conf" \
+  /etc/tmpfiles.d/gw-recordings.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/gw-recordings.conf
+sudo stat -c '%a %U:%G %n' /var/lib/gw/recordings
+sudo -u gwshell test -w /var/lib/gw/recordings
+sudo -u gwapi test -r /var/lib/gw/recordings
+
+api=/opt/gw/app/dist
+shell=/opt/gw/lib
+for path in "$api" "$shell"; do
+  sudo test -d "$path"
+  sudo test ! -e "$path.next-$release_id"
+  sudo test ! -e "$path.before-$release_id"
+  sudo install -d -o root -g root -m 0755 "$path.next-$release_id"
+done
+sudo cp -R "$STAGE/api/dist/." "$api.next-$release_id/"
+sudo cp -a "$shell/." "$shell.next-$release_id/"
+sudo cp -R "$STAGE/shell/." "$shell.next-$release_id/"
+sudo chown -R root:root "$api.next-$release_id" "$shell.next-$release_id"
+
+sudo systemctl stop gw-api
+sudo mv -T "$api" "$api.before-$release_id"
+sudo mv -T "$api.next-$release_id" "$api"
+sudo mv -T "$shell" "$shell.before-$release_id"
+sudo mv -T "$shell.next-$release_id" "$shell"
+sudo systemctl start gw-api
+curl --fail --silent --show-error http://127.0.0.1:3000/api/v1/health
+~~~
+
+Verify recording path configuration before starting the new release. Both the shell and API default to `/var/lib/gw/recordings`. Run the real SSH smoke before activating the static site. To stage the Dashboard and activate the reviewed vhost change, run the following commands. Use `GATEWAY_HTTPS_ORIGIN` and `GATEWAY_CA_FILE` from the accepted Phase 2 setup.
+
+~~~bash
+static="/opt/gw/dashboard/releases/$release_id"
+sudo test ! -e "$static"
+sudo install -d -o root -g root -m 0755 "$static"
+sudo cp -R "$STAGE/dashboard/." "$static/"
+sudo chown -R root:root "$static"
+# Back up the accepted vhost and edit its Dashboard location to serve $static/.
+sudo nginx -t
+sudo systemctl reload nginx
+curl --fail --silent --show-error --cacert "$GATEWAY_CA_FILE" \
+  "$GATEWAY_HTTPS_ORIGIN/dashboard/" >/dev/null
+~~~
+
+For a completed Phase 3 cutover rollback, restore the previous Dashboard vhost first if it changed, validate it and reload Nginx. With user SSH isolated and the API stopped, move the current API and shell aside and restore their matching `.before-$release_id` directories.
+
+~~~bash
+sudo test -d "$api.before-$release_id"
+sudo test -d "$shell.before-$release_id"
+sudo test ! -e "$api.failed-$release_id"
+sudo test ! -e "$shell.failed-$release_id"
+sudo systemctl stop gw-api
+sudo mv -T "$api" "$api.failed-$release_id"
+sudo mv -T "$api.before-$release_id" "$api"
+sudo mv -T "$shell" "$shell.failed-$release_id"
+sudo mv -T "$shell.before-$release_id" "$shell"
+sudo systemctl start gw-api
+curl --fail --silent --show-error http://127.0.0.1:3000/api/v1/health
+~~~
