@@ -1,6 +1,6 @@
 # Project checkpoint — repository handoff
 
-**Date:** 2026-12-06. **Last verified infrastructure commit** `57f930c`. **Verified main baseline** `a1e93883e51ffcf7437428e649c6f6a84a40b06a` (PR #6, Gate E gateway shell). **Verified Phase 2 progress** 6/8 milestones (75%). **Current work** Gate F CLI on `feature/cli`, implemented and locally tested, pending owner review and CI. Phase 3 has not started. The Phase 2 application has not been deployed to the lab.
+**Date:** 2026-12-09. **Last verified infrastructure commit** `57f930c`. **Main before this closeout** `beb0bd85c6c6c51b4a2aecb9fe1446124be5c66d` (PR #9, SSH authentication provenance); the deployed Gateway release is the same `beb0bd8`. **Gate G (live acceptance) — CLOSED with recorded limitations:** 12 of 13 acceptance packages accepted, P05 (external removable backup) deferred. The closeout change (CLI certificate-pairing fix and regression test, PostgreSQL UTC documentation, this checkpoint) is on `feature/phase2-acceptance`, pending push, CI and review. Phase 3 (session recording) and the dashboard are developed separately and are not part of this closeout. See "Gate G final result" below.
 
 **Gate A (database foundation) — CLOSED.** PR #2 merged at `e451047e943a77a0caa6c0939ba173410303d576` (feature commit `943e439`); main push CI for that SHA: API CI run 47561181013 and Phase 1 - Ansible CI run 47561180991 both successful.
 
@@ -117,7 +117,7 @@
 
 **G5-1 (provenance spike) — VERIFIED and CLOSED** (owner-run on the Gateway, temporary account, rolled back). Without a terminal the PAM hook, the forced command and `sudo` shared audit session ID 170; with a terminal they shared 172. The certificate hashes matched. The hook ran as root, twice per session with identical data. Rollback was verified, a fresh maintenance login worked and all services stayed active.
 
-**G5-2 (SSH authentication provenance) — APPROVED by the independent review (Codex), not yet committed or deployed.** Branch `feature/ssh-auth-provenance` from `1c8746b`. [ADR-019](architecture-decisions.md) · [Authentication provenance](../gw-shell/README.md#authentication-provenance) · [Deploying the PAM change](../gw-shell/README.md#deploying-the-pam-change)
+**G5-2 (SSH authentication provenance) — CLOSED.** Approved by the independent review (Codex), merged through PR #9 at `beb0bd8`, deployed in G5-3/G5-4. The notes below are the pre-merge record. Branch `feature/ssh-auth-provenance` from `1c8746b`. [ADR-019](architecture-decisions.md) · [Authentication provenance](../gw-shell/README.md#authentication-provenance) · [Deploying the PAM change](../gw-shell/README.md#deploying-the-pam-change)
 
 - **Problem fixed:** a gateway user could start the session stage directly through `sudo` with a copied public certificate, with no private key. The API cannot check possession.
 - **Fix:** an `optional` `pam_exec` session hook (root, `gw-users` only) writes `/run/gw-auth/<audit session id>` (`0440 root:gwshell`) with the audit session ID, login UID, account and the certificate from `SSH_AUTH_INFO_0`. The session stage requires a matching record for its own `/proc/self/sessionid` and `loginuid` before it reads the token, calls the API or starts `ssh`. Records are atomic and never overwritten; identical duplicate hook calls keep the first record; a conflicting call rejects the session; the record is removed at session close and accepted for at most 60 s. The launchers now use `/opt/gw/node/bin/node`. The API, the sudo rule, the database and the dependencies are unchanged.
@@ -142,6 +142,80 @@
   - intended change set: 25 files (13 modified, 12 new).
 - **Not verified:** nothing here has run on the real PAM, `sshd` or `sudo` stack, except the G5-1 spike.
 
+**Gate G live acceptance (2026-12-08).** Owner-verified steps (details in the private cumulative checkpoint):
+
+- **G5-3 — CLOSED.** The pinned release `beb0bd8` is installed on the Gateway (code, configuration, API settings).
+- **G5-4 — CLOSED.** Independent SSH isolation (`DenyGroups gw-users` in `05-gw-isolation.conf`), the scoped SSH CA policy and the PAM hook are active and committed. The timed PAM rollback was proven with a held session.
+- **G5-5 — CLOSED for web01 only.**
+  - Target accounts `gwjunior`/`gwsenior` and principals `hop2:<user>` exist on web01.
+  - The Gateway `/etc/gw/known_hosts` pins web01 `SHA256:8asxwqh4IV4s5ejO7UVQfRYWNrdu9l/LiGs3SfWOK5Y`.
+  - db01 and files01 are not configured.
+- **G5-6 — CLOSED.** Covered:
+  - isolation denial;
+  - a live first-hop login with `unknown_certificate` refused by the API;
+  - refusal of a direct `sudo` with a real unused certificate (no grant check);
+  - the live provenance record lifecycle.
+- **P01 — CLOSED, P02 — CLOSED.** The PAM environment canaries are absent at open and close. The disposable probe account and its files were removed.
+- **P03/P04 — CLOSED (2026-12-08):** authentication provenance negatives, forced-command restrictions and automatic isolation rollback. Bounded root runner, pinned hashes, one owner `sudo`.
+  - **Synthetic provenance (root test process, deployed hook): 24/24 PASS.** Refused cases: no record, another certificate, forged `SSH_USER_AUTH`, a stale record, a conflict mark. Only the control reached the API (`unknown_certificate`).
+  - **Real SSH, bounded window (only `gwjunior` from 10.10.10.1): 20 PASS, 2 FAIL (harness).**
+    - Refused by `sshd`: an expired certificate, a raw key, a `hop2:` principal, another user's certificate, no principals, a foreign CA.
+    - Refused at the API: two principals (`invalid_certificate`), a forged environment and a forged `SSH_ORIGINAL_COMMAND`.
+    - Refused by the forced command: `-W`, `-R`, X11, legacy scp, arbitrary commands.
+    - T2 (scp in SFTP mode) and T3 (sftp) were rejected (`Connection closed`, exit 255, no file created on the Gateway, no extra grant check). They are recorded as FAIL because the expected usage text was not shown to the client.
+  - **Automatic rollback (P04-R): verifier 30/30 PASS.**
+    - The systemd timer restored isolation exactly once, after the deadline and after the tests. No manual restore was used.
+    - Afterwards `gwjunior` was refused and a fresh maintenance login worked.
+    - During the window `sshd` accepted only the two expected certificates. The API made exactly 3 grant checks.
+    - The baseline (PAM checker, KRL, configuration) was unchanged, and `/run/gw-auth` was empty.
+  - **Evidence and cleanup.**
+    - Evidence: `/root/g5-p0304/evidence` on the Gateway, and `~/sna12-lab-tests/p03-p04/evidence` on Zorin (with a SHA-256 manifest).
+    - Probe private keys were shredded; staging folders were removed.
+    - Two root-owned tmpfs folders (`/run/g5-p0304*`) are removed by the next runner.
+- **P05–P09 — preparation record from 2026-12-08 (superseded by "Gate G final result" below; the packages were run later).** Scripts, pins and run order are in `~/sna12-lab-tests/p05-p09/README.md`; the Zorin CLI configuration is in place.
+  - P05: encrypted MFA key backup (gpg AES-256), with recovery verified on Zorin before any enrollment.
+  - P06: live LDAP, MFA and JWT authentication. The bootstrap SQL uses in-transaction assertions instead of `\gset`/`\if`, a live negative control (must roll back), and an independent read-only check.
+  - P07: CLI, RBAC and certificate issuance.
+  - P08: db01 and files01 accounts, `hop2:` principals and pinned host keys, through Ansible as in G5-5. db01 and files01 answer on port 22 from the Gateway again (2026-12-08). If P08 fails, the batch continues with web01 only.
+  - P09: real end-to-end SSH connection: gwjunior to web01, a host-key mismatch, and gwsenior to db01 and files01 if P08 passed.
+  - Independent review: Codex cannot run in the editor sandbox. A focused host-side review request is in `REVIEW-REQUEST.md`.
+- **Open on 2026-12-08 (closed or recorded in the final result below):**
+  - **P11:** actual `sshd` revocation (KRL) enforcement, and the KRL lockdown/recovery isolation.
+  - The remaining checklist packages.
+  - Gateway-shell checks not covered by P09: target-side `source-address` enforcement, orphan handling on the real stack, `already_claimed`.
+
+**Gate G final result (2026-12-09).** All numbers below are from the evidence files named here. Original runner verdicts were never edited. Where a runner reported FAILED because of a test-script defect, the failed verdict stays on record and the owner accepted the package on recovered evidence (a read-only recheck or an acceptance script that re-reads the stored evidence). Every live run used a bounded window with an automatic restore, and every run ended with the isolation (`DenyGroups gw-users`), the host-key pin, the KRL manifest and the audit chain verified.
+
+| Package | Run | Runner verdict | Final status |
+|---|---|---|---|
+| P01–P04, P06, P08 | earlier runs (see above and the private checkpoint) | accepted before 2026-12-09 | accepted |
+| P05 external removable backup | none | not run (no USB stick available) | **deferred** (still open) |
+| P07 CLI, RBAC, certificate ownership and binding | evidence from P10 (O1–O3, K) | none of its own | accepted by the owner on the recovered P10 evidence |
+| P09 end-to-end shell | `3a3c7a9cf6fdc0ef` | OK, 7 PASS / 0 FAIL, both markers (gwjunior to web01, a host-key mismatch refused, gwsenior to db01 and files01; sessions correlated by request, certificate and session id) | accepted. Earlier attempts: `b99768ba04f0db4b` failed (certificate pairing, fixed below); three others stopped before any test. |
+| P10 hardening | `6ee1a376eeb1542d` | **FAILED**: client 11 PASS / 2 FAIL, Gateway 8 failed checks. All were test-script defects (an invalid `GROUP BY` aborted the evidence SQL, a journal line that sshd never writes, a wrong JSON field name). Earlier attempt `18f15a54d712bbbe` stopped at preflight (CA key not loaded in the agent after a restart). | accepted by the owner on `P10-RECHECK-OK` (read-only, ID-correlated database and journal recheck) and `P10-O2-RECHECK-OK` (API ownership check) |
+| P11a revocation | `b1db57df6bbda6ef` | **FAILED** on one check: the baseline comparison still hashed the KRL, which this package changes on purpose | accepted by `p11a-accept.sh` (re-reads the stored evidence, then publishes the manifest). The real `sshd` refused the revoked certificate ("revoked by file"), the control certificate worked, a second revoke returned 409. |
+| P11b isolated | `1cda54ac568baa54`, then `777ad27a6f13476b` | first run **FAILED** on one check (the test looked for the CA fingerprint in a log line that names the certificate); rerun OK, 0 failed | accepted (rerun) |
+| P11b live lockdown and recovery | `e65960717de2cfb1` | **FAILED** on one check (the matcher did not allow sshd's `error: ` log prefix; the evidence line itself was correct) | accepted by `p11b-accept.sh` (verifies the stored evidence and the live KRL against the pre-drill base, then publishes the manifest). Lockdown refused a valid certificate, reconcile restored it, nothing was lost, the API restarted only after the KRL was verified. |
+| P12 orphan handling | `cb6efcad0ad1de41` | Gateway OK (0 failed checks); client **FAILED** 3 of 4 checks | accepted with a **limited scope** (below). An earlier attempt `4925628afa6d87ed` stopped at login before any window. |
+| P13 final safe state | `41a8153113ee4160` | Gateway OK; client OK (4 PASS, 0 FAIL) | accepted |
+
+**P12 scope (limited).** The Gateway proved the process chain, the kills and the bounds with the real session scopes, process snapshots, journal lines and database rows: after a client disconnect the whole chain was gone in 0 s; after a front-stage kill the `ssh` to web01 was gone 6 s later; after a session-stage kill the `ssh` stayed until its deadline and was gone 904 s after the kill (bound 909 s). Each transcript shows the web01 login banner, so the second hop was open. The three client checks failed because the runner killed each session about 2 s after it opened, before the owner could type the marker command (`echo P12-READY; sleep 1200`). **The long-running `sleep` workload on web01 was therefore not demonstrated**, and whether a remote command ends when the connection drops depends on the target `sshd`, not on a Gateway control. The failed client verdict is kept. See `P12-ACCEPTANCE.md` in the lab folder.
+
+**Limitations and deferred items (all recorded, none hidden).**
+
+- **P05 deferred:** the encrypted MFA-key backup on removable media was not made (no USB stick). Only the on-host encrypted copy exists.
+- **Stale `LIVE` row:** session `08f01136-5895-4b8e-9a73-4ede81b6e41b` (P12 case O1) stays `LIVE` in the database although it expired. This is the documented behaviour: there is no reaper. P13 lists it and confirms no unexpired `LIVE` session exists.
+- **Unknown-COMMIT not exercised live:** the KRL recovery drill ran with `--unknown-commits-complete` and zero such events in the retained journal. The unknown-`COMMIT` case is covered only by the repository's database tests, not by a live drill.
+- **Revocation does not end an open session**; session recording is Phase 3.
+- **Ansible maintenance certificate expired:** the certificate used for Ansible runs to the targets expired and was not renewed (not needed for these packages; renewing it needs the CA passphrase and a separate owner approval).
+- **Clock incident:** after a VM pause the IDP and the three targets ran about 8 hours slow (chrony `makestep 1.0 3` cannot step a clock after a pause). A one-time `chronyc makestep` fixed it on 2026-12-09. The permanent chrony configuration was not changed; a lasting fix (for example `makestep 1.0 -1`) and authenticated time sources are future work.
+- **Time zone:** three certificates signed before the UTC fix had a shifted validity window. They were never used (zero sessions) and have expired. The required database setting is now documented in [api/README.md](../api/README.md#database) ("Session time zone must be UTC").
+- **OpenSSH certificate pairing (fixed):** the CLI passed the certificate twice (`-i <key>` and `CertificateFile=`). With certificate-only `PubkeyAcceptedAlgorithms` OpenSSH then treated the certificate as a private key (`Load key "…-cert.pub": error in libcrypto`) and the login was refused (P09 first failure). The CLI now relies only on the `<key>-cert.pub` pairing and refuses an unpaired path. Regression tests: effective-option assertions and a real `ssh -vvv` trace (CLI suite 32/32).
+- **Test tooling:** the live runners, the recheck and acceptance scripts and their pins are kept outside Git in `~/sna12-lab-tests/p09-p13/` (final pins in `PINS-20261209.sha256` and `PINS-recheck-20261209.sha256`; the evidence manifest in `EVIDENCE-FINAL-20261209.sha256`). The evidence-time manifest `evidence/SHA256SUMS` was written while the last client log was still being appended, so that one file differs from it by design; the final manifest covers all 38 evidence files and verifies. The evidence SQL of all packages was validated on a disposable local PostgreSQL with good and bad data (`sqlcheck.mjs`, 31 checks) before the later live runs.
+- **Final state:** `DenyGroups gw-users` stays in force. Lifting it for normal use is a separate owner decision with its own plan. The KRL manifest in force is `krl-manifest.p11b`; the original manifest `/root/g5-3/krl.before` is kept as history.
+
+**Local checks for this closeout (2026-12-09):** CLI `npm run typecheck`, `npm test` (32 tests, 0 failed), `npm audit` (production and high level: 0 vulnerabilities); API `npm run format:check` passed. The API database test suites were not run here because they need the shared disposable database `zt_test`, which was reserved for another task; the owner ran the foundation database tests earlier (22/22). The GitHub CI result for the pushed commit is still to be recorded.
+
 **Step 75B (documentation only, committed as `ae7d326`):** The shared documentation set was applied with a backup outside the repository (`~/sna12-backups/step75b-docs-20261204-115617/`), then corrected after owner and ChatGPT review: the accidental character in the ADR file was removed, planned final ports from reference section 4.2 were added to the IP plan, the CLI technology was documented, and the remaining reference automation requirements were listed in [phase status](phase1-status.md). No infrastructure, VM, SSH, firewall or database change was made. Private reference material is kept outside Git at `~/sna12-project-reference/`.
 
 **Step 77 (NestJS API foundation) — merged to main** as `689318a` (PR #1, merge `4cd1d65`; GitHub CI result not re-checked in this update). Historical review notes: Steps 77B–77D are implemented on local branch `feature/phase2-api-foundation`, created from `ae7d326`. The first implementation was reviewed (architecture provisionally accepted). Review corrections were applied: generic request-body errors, allowlisted startup messages, a sanitising logger that also covers NestJS internal error logs, `.env` start-command tests, stricter TypeScript, and product naming. They are **not staged, committed or pushed**, and the API CI workflow has not run on GitHub yet. Local evidence from a clean run (Claude Code, VS Code Flatpak, Node.js 24.23.0 / npm 11.21.3): `npm ci`, both audits (production: 0 findings), type check, ESLint, Prettier check, build, 81 unit tests and 44 E2E tests passed with 0 skipped. The compiled app was observed listening only on `127.0.0.1:3000` (kernel `/proc/net/tcp`) and answered `GET /api/v1/health` with `200 {"status":"ok"}`. The host-terminal `ss` listener check (procedure in HANDOFF) is still pending. Step 77 is complete only after ChatGPT review, user approval, commit, push and a green API CI run. See [HANDOFF](HANDOFF.md).
@@ -154,7 +228,7 @@
 - Current lab SSH, firewall, TLS reload and Ansible convergence verified. See [phase status](phase1-status.md) and [ADRs](architecture-decisions.md) for evidence and constraints.
 - Fresh Vagrant deployment, full initial bootstrap, change-path safety and recovery remain open.
 - Outstanding infrastructure work includes the final port policy (reference section 4.2), target services, Ansible `gateway`/`target`/`workstation` roles, `site.yml`/`teardown.yml`, `Makefile` and Ansible Vault.
-- The merged API foundation uses NestJS 11.2.12 and Node.js 24.23.0, with a loopback-only `127.0.0.1` listener, global prefix `/api/v1` and liveness endpoint `GET /api/v1/health`. Gates A through F and the trusted proxy are merged (main `1c8746b`). Gate G is in progress; G5-2 is approved and awaiting the owner's commit. [ADR-013](architecture-decisions.md)
+- The merged API foundation uses NestJS 11.2.12 and Node.js 24.23.0, with a loopback-only `127.0.0.1` listener, global prefix `/api/v1` and liveness endpoint `GET /api/v1/health`. Gates A through F, the trusted proxy and SSH authentication provenance are merged (main `beb0bd8`). Gate G is in progress (see "Gate G live acceptance"). [ADR-013](architecture-decisions.md)
 
 ## Tracked requirements raised by Step 77
 
@@ -168,22 +242,13 @@
 
 ## Next actions
 
-1. G5-2: owner commit, PR and CI on `feature/ssh-auth-provenance` (the Gateway PAM preflight with the final checker is already done).
-2. G5 live acceptance tests (each step approved separately, maintenance access kept, `DenyGroups gw-users` until the negative tests pass):
-   - install the launchers, the compiled files and `/opt/gw/tools` root-owned with checksums; accounts, tmpfiles, token and the two `api.env` values; sudoers checked with `visudo -cf`;
-   - `gw-pam activate`, a new maintenance login, `commit`; the timer rolls back without a commit; a connection opened before activation runs no hook; one opened while active still runs it safely at logout after a rollback;
-   - canary: a `~/.pam_environment` marker and a client `LC_*` variable are absent from the hook's environment at open and close;
-   - the record holds the right login UID and is removed at logout; users cannot list, read or write `/run/gw-auth`; a maintenance login creates no record;
-   - direct `sudo` to the session stage from outside the user's own SSH login, with a real unused certificate, is refused with no grant check in the API audit; a certificate other than the session's and a forged `SSH_USER_AUTH` are refused;
-   - the existing KRL is unchanged (same checksum); `SSH_KRL_FILE` and `RevokedKeys` name `/etc/gw/krl/revoked_keys`;
-   - target accounts and `hop2:` principals on web01 first, with the host key collected over a trusted channel.
-3. Gate G integration (before normal Gateway SSH is enabled):
-   - verify the workstation HTTPS API endpoint, trusted CA and Gateway host key, then exercise `gw login` and `gw connect db01 --reason "check slow queries"` on the approved lab setup;
-   - deploy the CA custody, the Gateway `sshd` configuration and the initial KRL with an approved operation and recovery plan;
-   - verify real `sshd` enforcement: certificate login, `force-command`, revoked certificates refused, lockdown refusing user certificates while maintenance access works, and the independent user-SSH isolation used during KRL recovery;
-   - verify the gateway shell on the real stack (list in `gw-shell/README.md`): `SSH_USER_AUTH` provenance, the sudo restrictions and `env_keep`, direct-invocation refusal, scp/sftp/forwarding refusal, the real second hop (host-key mismatch refused, `source-address` enforced by the target, `hop2:<user>` mapping), and orphan ssh handling when the session or front stage is killed.
-4. Plan and approve applying migration 4 to `zt_dev`, then the lab IDP database change, with an operation and recovery plan.
-5. Live FreeIPA verification of the authentication prerequisites listed above.
+1. Owner: review this branch, push it, open the pull request and record the GitHub CI result (API CI and CLI CI) here.
+2. **P05:** make and verify the encrypted removable-media backup of the MFA key (script and procedure are in `~/sna12-lab-tests/p05-removable/`), then record the result.
+3. Owner decision on lifting `DenyGroups gw-users` for normal use, with its own plan.
+4. Optional hardening found by this acceptance: a reaper for stale `LIVE` rows, a lasting chrony fix and authenticated time sources, renewing the Ansible maintenance certificate, and a live drill for the unknown-`COMMIT` recovery case.
+5. Phase 3 (session recording) and the dashboard are integrated separately after this change is merged.
+6. Plan and approve applying migration 4 to `zt_dev`, then the lab IDP database change, with an operation and recovery plan.
+7. Live FreeIPA verification of the remaining authentication prerequisites (directory search bound, FreeIPA lockout interaction).
 
 ## Future Work (optional, not required for Phase 2)
 

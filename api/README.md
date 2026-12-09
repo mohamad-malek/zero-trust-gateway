@@ -706,6 +706,19 @@ PostgreSQL 16 through Prisma 7.10.1 (`prisma-client` generator, `@prisma/adapter
   - `DELETE` only on `user_roles` and `role_permissions`;
   - only `SELECT` and `INSERT` on `audit_log`.
 
+**Session time zone must be UTC (required).** `@prisma/adapter-pg` sends a JavaScript `Date` as UTC wall-clock text **without** an offset, and reads `timestamptz` values by replacing the server's offset with `+00:00`. Both are correct only when the database session `TimeZone` is `UTC`. With another zone (for example `Asia/Beirut`, +02:00 in winter) every database time the API reads (`now()`, `decided_at`, `clock_timestamp()`) is shifted by the zone offset (two hours late for +02:00), and the API signs SSH certificates whose validity window is shifted by the same amount (for +02:00 it starts two hours in the future). The required setting is stored in the database, on the runtime role for this database, so it survives restarts:
+
+```sql
+-- as a database administrator, once (verify before and after; no other role or database is changed)
+ALTER ROLE sna12_app IN DATABASE sna12_gateway SET TimeZone = 'UTC';
+-- verify (expected: TimeZone=UTC)
+SELECT array_to_string(s.setconfig, ',') FROM pg_db_role_setting s
+  JOIN pg_roles r ON r.oid = s.setrole JOIN pg_database d ON d.oid = s.setdatabase
+ WHERE r.rolname = 'sna12_app' AND d.datname = 'sna12_gateway';
+```
+
+It takes effect for new connections only, so restart `gw-api` after changing it. It is not created by Ansible: a rebuilt database or a recreated role must set it again. Time logic that runs inside SQL (lockout, MFA activation expiry, session expiry, KRL recovery) uses database time directly and is not affected by the session zone; certificate validity is computed in the API from database time and is affected.
+
 **Transport.** Both paths require TLS, trust only the configured CA file and verify the host name:
 
 - the runtime `pg` connection uses TLS 1.3, and its `ca` option replaces Node's default roots;

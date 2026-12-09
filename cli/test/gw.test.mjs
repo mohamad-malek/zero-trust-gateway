@@ -351,6 +351,16 @@ test('approved requests use fresh credentials and isolated, certificate-only SSH
       /^identityagent none$/m, /^identitiesonly yes$/m, /^clearallforwardings yes$/m,
       /^pubkeyacceptedalgorithms ssh-ed25519-cert-v01@openssh\.com$/m, /^user testuser$/m,
     ]) assert.match(effective, line);
+    // Regression (P09 "Load key identity-cert.pub: error in libcrypto"): the
+    // certificate must be paired with the key by OpenSSH's "<key>-cert.pub"
+    // convention, never listed separately as a CertificateFile.
+    assert.doesNotMatch(effective, /^certificatefile /m);
+    assert.equal(effective.match(/^identityfile .*$/gm)?.join('\n'), 'identityfile ' + key);
+    const certifiedKey = exec('/usr/bin/ssh-keygen', ['-L', '-E', 'sha256', '-f', key + '-cert.pub'])
+      .match(/Public key: ED25519-CERT (SHA256:\S+)/)?.[1];
+    const plainKey = exec('/usr/bin/ssh-keygen', ['-l', '-E', 'sha256', '-f', key + '.pub']).split(' ')[1];
+    assert.ok(certifiedKey);
+    assert.equal(certifiedKey, plainKey);
   };
   await connect('db01', ' test reason ', new AbortController().signal, simulatedSsh);
   await connect('db01', ' test reason ', new AbortController().signal, simulatedSsh);
@@ -453,6 +463,38 @@ test('approved request returns 4 and cleans up when real OpenSSH cannot negotiat
   assert.match(result.error, /SSH connection failed/);
   assert.ok(temp);
   assert.equal(existsSync(temp), false);
+});
+
+test('real OpenSSH loads the certificate as the private key\'s certificate, not as a separate file', { timeout: 10000 }, async (t) => {
+  // Regression for P09: with a separate CertificateFile and certificate-only
+  // PubkeyAcceptedAlgorithms, ssh had no private key paired with the
+  // certificate and tried to read identity-cert.pub as a private key.
+  // Here the real client connects to a TCP listener that closes at once; the
+  // identity files are loaded before the SSH banner exchange fails.
+  const listener = tcpServer((socket) => socket.destroy());
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  t.after(() => listener.close());
+  authenticated(t, (req) => [201, approval(req.body.publicKey)],
+    { gatewayHost: '127.0.0.1', gatewayPort: listener.address().port });
+  let trace = '';
+  let key;
+  const tracedSsh = async (args) => {
+    key = args[args.indexOf('-i') + 1];
+    const child = spawn('/usr/bin/ssh', ['-vvv', ...args], {
+      stdio: ['ignore', 'ignore', 'pipe'], env: { LC_ALL: 'C', TZ: 'UTC' },
+    });
+    child.stderr.on('data', (chunk) => { trace += chunk; });
+    await once(child, 'close');
+  };
+  await connect('db01', 'test', new AbortController().signal, tracedSsh);
+  assert.ok(key);
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // OpenSSH 9.x: "identity file <key>-cert type <n>"; 10.x: "loaded identity pubkey from <key>: ED25519-CERT".
+  assert.match(trace, new RegExp('identity file ' + escaped + '-cert type [0-9]+|' +
+    'loaded identity pubkey from ' + escaped + ': ED25519-CERT'));
+  assert.doesNotMatch(trace, /certificate file |loaded identity cert from /);
+  assert.doesNotMatch(trace, /Load key/);
 });
 
 test('SIGTERM stops the active OpenSSH child and removes its temporary credentials', { timeout: 10000 }, async (t) => {
