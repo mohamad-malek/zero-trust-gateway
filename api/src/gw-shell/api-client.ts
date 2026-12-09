@@ -1,5 +1,6 @@
 /**
- * The gateway shell's HTTP client for the two internal endpoints.
+ * The gateway shell's HTTP client for the internal endpoints: grant check,
+ * session heartbeat (liveness and termination requests) and session end.
  *
  * Plain HTTP to 127.0.0.1 only (the API listens on loopback; the credential
  * never leaves the host). The service token goes in the Authorization
@@ -15,6 +16,7 @@ import { isAllowedPrincipal } from '../certificates/certificate-profile';
 import { isUnicastIpv4 } from '../sessions/session-config';
 import { isValidTarget } from '../sessions/target-name';
 import type { SessionEndReason } from '../sessions/dto/internal-requests';
+import type { RecordingSummary } from './recorder';
 
 const MAX_RESPONSE_BYTES = 64 * 1024;
 export const API_TIMEOUT_MS = 15_000;
@@ -62,6 +64,7 @@ function post(
   endpoint: ApiEndpoint,
   path: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<{ status: number; json: unknown }> {
   return new Promise((resolve, reject) => {
     const payload = Buffer.from(JSON.stringify(body), 'utf8');
@@ -69,6 +72,7 @@ function post(
     const fail = (): void => {
       if (!done) {
         done = true;
+        clearTimeout(deadline);
         reject(new ApiUnavailableError());
       }
     };
@@ -83,7 +87,7 @@ function post(
           'content-type': 'application/json',
           'content-length': payload.length,
         },
-        timeout: endpoint.timeoutMs ?? API_TIMEOUT_MS,
+        signal,
       },
       (response) => {
         const chunks: Buffer[] = [];
@@ -104,6 +108,7 @@ function post(
               Buffer.concat(chunks).toString('utf8'),
             ) as unknown;
             done = true;
+            clearTimeout(deadline);
             resolve({ status: response.statusCode ?? 0, json });
           } catch {
             fail();
@@ -112,10 +117,10 @@ function post(
         response.on('error', fail);
       },
     );
-    req.on('timeout', () => {
+    const deadline = setTimeout(() => {
       req.destroy();
       fail();
-    });
+    }, endpoint.timeoutMs ?? API_TIMEOUT_MS);
     req.on('error', fail);
     req.end(payload);
   });
@@ -185,18 +190,26 @@ export async function checkGrant(
   return { allowed: true, grant: parseGrant(json, asked) };
 }
 
-export async function endSession(
-  endpoint: ApiEndpoint,
-  sessionId: string,
-  report: {
-    readonly reason: SessionEndReason;
-    readonly bytesIn: number;
-    readonly bytesOut: number;
-  },
-): Promise<void> {
+export interface EndReport {
+  readonly reason: SessionEndReason;
+  readonly bytesIn: number;
+  readonly bytesOut: number;
+  /** Absent if recording was not possible (the API then stores none). */
+  readonly recording?: RecordingSummary;
+}
+
+function checkSessionId(sessionId: string): void {
   if (!UUID.test(sessionId)) {
     throw new ApiUnavailableError();
   }
+}
+
+export async function endSession(
+  endpoint: ApiEndpoint,
+  sessionId: string,
+  report: EndReport,
+): Promise<void> {
+  checkSessionId(sessionId);
   const { status } = await post(
     endpoint,
     `/internal/sessions/${sessionId}/end`,
@@ -205,4 +218,31 @@ export async function endSession(
   if (status !== 200) {
     throw new ApiUnavailableError();
   }
+}
+
+/**
+ * Liveness report. The answer says whether an administrator asked for
+ * this session to be terminated. Anything but a clean answer is an error
+ * (the caller keeps the session and retries; it never guesses).
+ */
+export async function heartbeat(
+  endpoint: ApiEndpoint,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{ readonly terminate: boolean }> {
+  checkSessionId(sessionId);
+  const { status, json } = await post(
+    endpoint,
+    `/internal/sessions/${sessionId}/heartbeat`,
+    {},
+    signal,
+  );
+  if (
+    status !== 200 ||
+    !isRecord(json) ||
+    typeof json['terminate'] !== 'boolean'
+  ) {
+    throw new ApiUnavailableError();
+  }
+  return { terminate: json['terminate'] };
 }

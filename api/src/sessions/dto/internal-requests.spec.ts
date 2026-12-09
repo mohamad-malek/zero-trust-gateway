@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { INVALID_REQUEST_MESSAGE } from '../../access/dto/access-requests';
 import {
+  parseHeartbeat,
   parseGrantCheck,
   parseSessionEnd,
   parseSessionId,
@@ -94,6 +95,7 @@ describe('internal request parsing', () => {
         reason,
         bytesIn: 0,
         bytesOut: 12,
+        recording: null,
       });
     });
 
@@ -115,5 +117,54 @@ describe('internal request parsing', () => {
     for (const id of ['x', '', '0F9D3D7E-0B5E-4F3C-9D2A-1A2B3C4D5E6F', 7]) {
       refused(() => parseSessionId(id));
     }
+  });
+
+  describe('phase 3 bodies', () => {
+    const SHA = 'a'.repeat(64);
+    it('end: preserves recording and ignores the legacy drop count', () => {
+      expect(
+        parseSessionEnd({
+          reason: 'terminated',
+          bytesIn: 1,
+          bytesOut: 2,
+          recording: { sha256: SHA, bytes: 10, events: 2, truncated: false },
+          commandsDropped: 3,
+        }),
+      ).toEqual({
+        reason: 'terminated',
+        bytesIn: 1,
+        bytesOut: 2,
+        recording: { sha256: SHA, bytes: 10, events: 2, truncated: false },
+      });
+      for (const recording of [
+        { sha256: SHA.toUpperCase(), bytes: 1, events: 1, truncated: false },
+        { sha256: SHA, bytes: -1, events: 1, truncated: false },
+        { sha256: SHA, bytes: 1, events: 1 },
+        { sha256: SHA, bytes: 1, events: 1, truncated: 'no' },
+        { sha256: SHA, bytes: 1, events: 1, truncated: false, path: '/etc' },
+      ]) {
+        refused(() =>
+          parseSessionEnd({
+            reason: 'deadline',
+            bytesIn: 0,
+            bytesOut: 0,
+            recording,
+          }),
+        );
+      }
+      refused(() =>
+        parseSessionEnd({
+          reason: 'deadline',
+          bytesIn: 0,
+          bytesOut: 0,
+          commandsDropped: -1,
+        }),
+      );
+    });
+
+    it('heartbeat: an empty object only', () => {
+      expect(() => parseHeartbeat({})).not.toThrow();
+      refused(() => parseHeartbeat({ terminate: true }));
+    });
   });
 });

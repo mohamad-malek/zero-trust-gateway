@@ -30,12 +30,18 @@
  * connection. Stop requests go to `timeout`, which forwards them to ssh, and
  * the final SIGKILL goes to their whole process group.
  *
- * Not done here (later phases): session recording, command auditing,
- * terminal resize forwarding (needs a pty library; ssh -tt uses a default
- * size). If this process is killed with SIGKILL nothing can clean up the key
- * directory or the session row: the second-hop certificate expires within
- * two minutes and works only from the Gateway address, and the open
- * connection ends at the deadline (see above).
+ * Recording (Phase 3): record target output before relaying it. A recording
+ * startup or write failure prevents further target access.
+ *
+ * A separate heartbeat carries operator termination requests. A successful
+ * acknowledgement is reported after the SSH process has closed.
+ *
+ * Not done here: terminal resize forwarding (needs a pty library; ssh -tt
+ * uses a default size). If this process is killed with SIGKILL nothing can
+ * clean up the key directory or report the end: the API's reconciler ends
+ * the row after the deadline (when `timeout` has ended ssh), the
+ * second-hop certificate expires within two minutes and works only from
+ * the Gateway address, and the open connection ends at the deadline.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -45,10 +51,13 @@ import type { SessionEndReason } from '../sessions/dto/internal-requests';
 import {
   checkGrant,
   endSession,
+  heartbeat,
   type ApiEndpoint,
+  type EndReport,
   type Grant,
 } from './api-client';
 import { createEphemeralKey } from './ephemeral-key';
+import { SessionRecorder, type RecordingSummary } from './recorder';
 import type { ShellConfig } from './shell-config';
 import { buildSshArgs } from './ssh-args';
 
@@ -57,6 +66,8 @@ export const UNAVAILABLE_MESSAGE = 'Service unavailable. Try again later.\r\n';
 export const FAILED_MESSAGE = 'Session could not be started.\r\n';
 export const DEADLINE_MESSAGE =
   '\r\n[gateway] Session time limit reached. Closing the connection.\r\n';
+export const RECORDING_UNAVAILABLE_MESSAGE =
+  '[gateway] Warning: the session recording could not be saved.\r\n';
 export const END_NOT_RECORDED_MESSAGE =
   '[gateway] Warning: the end of this session could not be recorded.\r\n';
 
@@ -65,6 +76,8 @@ export const STOP_GRACE_MS = 3_000;
 export const BACKSTOP_SECONDS = 5;
 const END_ATTEMPTS = 3;
 const END_RETRY_MS = 500;
+const END_TIMEOUT_MS = 3_000;
+export const HEARTBEAT_MS = 2_000;
 
 export interface SessionRequest {
   readonly target: string;
@@ -97,6 +110,7 @@ export interface RunnerDeps {
   readonly stopGraceMs?: number;
   readonly endRetryMs?: number;
   readonly backstopSeconds?: number;
+  readonly heartbeatMs?: number;
 }
 
 interface RelayOutcome {
@@ -104,6 +118,60 @@ interface RelayOutcome {
   readonly exitCode: number;
   readonly bytesIn: number;
   readonly bytesOut: number;
+}
+
+/** What the relay feeds to the recorder and the command capture. */
+interface RelayHooks {
+  output(chunk: Buffer): void;
+  /** Gives the session control a way to stop the relay. */
+  setStopper(stop: (reason: SessionEndReason) => void): void;
+}
+
+/** One in-flight heartbeat, with a separate lifetime from end reporting. */
+class SessionControl {
+  private readonly abort = new AbortController();
+  private timer: NodeJS.Timeout | undefined;
+  private busy = false;
+  private stopper: ((reason: SessionEndReason) => void) | null = null;
+
+  constructor(
+    private readonly endpoint: ApiEndpoint,
+    private readonly sessionId: string,
+    private readonly periodMs: number,
+  ) {}
+
+  setStopper(stop: (reason: SessionEndReason) => void): void {
+    this.stopper = stop;
+  }
+
+  start(): void {
+    void this.tick();
+    this.timer = setInterval(() => void this.tick(), this.periodMs);
+  }
+
+  finish(): void {
+    if (this.timer !== undefined) clearInterval(this.timer);
+    this.abort.abort();
+  }
+
+  private async tick(): Promise<void> {
+    if (this.busy || this.abort.signal.aborted) return;
+    this.busy = true;
+    try {
+      const answer = await heartbeat(
+        { ...this.endpoint, timeoutMs: this.periodMs * 2 },
+        this.sessionId,
+        this.abort.signal,
+      );
+      if (answer.terminate && !this.abort.signal.aborted) {
+        this.stopper?.('termination_acknowledged');
+      }
+    } catch {
+      // Retry while the session is open. The SSH deadline still applies.
+    } finally {
+      this.busy = false;
+    }
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -122,6 +190,8 @@ export async function runGatewaySession(
   };
   let directory: string | null = null;
   let claimed: string | null = null;
+  let recorder: SessionRecorder | null = null;
+  let control: SessionControl | null = null;
   let outcome: RelayOutcome = {
     reason: 'internal_error',
     exitCode: 1,
@@ -150,6 +220,23 @@ export async function runGatewaySession(
     const grant = answer.grant;
     // From here on the API holds a LIVE session that must be ended.
     claimed = grant.sessionId;
+    // No recording, no session (fail closed, before ssh starts).
+    recorder = new SessionRecorder({
+      directory: config.recordingDir,
+      sessionId: grant.sessionId,
+      ...(deps.term !== undefined ? { term: deps.term } : {}),
+    });
+    control = new SessionControl(
+      endpoint,
+      grant.sessionId,
+      deps.heartbeatMs ?? HEARTBEAT_MS,
+    );
+    const sessionControl = control;
+    const sessionRecorder = recorder;
+    const hooks: RelayHooks = {
+      output: (chunk) => sessionRecorder.output(chunk),
+      setStopper: (stop) => sessionControl.setStopper(stop),
+    };
     const certificateFile = join(directory, 'id-cert.pub');
     await writeFile(certificateFile, `${grant.certificate}\n`, {
       flag: 'wx',
@@ -165,14 +252,32 @@ export async function runGatewaySession(
       certificateFile,
       knownHostsFile: config.knownHostsFile,
     });
-    outcome = await relay(config, args, grant, deps);
+    control.start();
+    outcome = await relay(config, args, grant, deps, hooks);
     return outcome.exitCode;
   } catch {
     deps.stderr.write(FAILED_MESSAGE);
     return 1;
   } finally {
+    control?.finish();
+    let summary: RecordingSummary | undefined;
+    try {
+      summary = recorder?.close();
+    } catch {
+      deps.stderr.write(RECORDING_UNAVAILABLE_MESSAGE);
+    }
     if (claimed !== null) {
-      await reportEnd(endpoint, claimed, outcome, deps);
+      await reportEnd(
+        endpoint,
+        claimed,
+        {
+          reason: outcome.reason,
+          bytesIn: outcome.bytesIn,
+          bytesOut: outcome.bytesOut,
+          ...(summary !== undefined ? { recording: summary } : {}),
+        },
+        deps,
+      );
     }
     if (directory !== null) {
       await rm(directory, { recursive: true, force: true }).catch(
@@ -185,16 +290,16 @@ export async function runGatewaySession(
 async function reportEnd(
   endpoint: ApiEndpoint,
   sessionId: string,
-  outcome: RelayOutcome,
+  report: EndReport,
   deps: RunnerDeps,
 ): Promise<void> {
   for (let attempt = 1; attempt <= END_ATTEMPTS; attempt += 1) {
     try {
-      await endSession(endpoint, sessionId, {
-        reason: outcome.reason,
-        bytesIn: outcome.bytesIn,
-        bytesOut: outcome.bytesOut,
-      });
+      await endSession(
+        { ...endpoint, timeoutMs: END_TIMEOUT_MS },
+        sessionId,
+        report,
+      );
       return;
     } catch {
       if (attempt < END_ATTEMPTS) {
@@ -211,6 +316,7 @@ function relay(
   args: readonly string[],
   grant: Grant,
   deps: RunnerDeps,
+  hooks: RelayHooks,
 ): Promise<RelayOutcome> {
   const { stdin, stdout, stderr, signals } = deps;
   const graceMs = deps.stopGraceMs ?? STOP_GRACE_MS;
@@ -253,6 +359,7 @@ function relay(
     let bytesOut = 0;
     let initiated: SessionEndReason | null = null;
     let finished = false;
+    let recordingFailed = false;
     let killTimer: NodeJS.Timeout | undefined;
     const rawBefore = stdin.isTTY === true;
 
@@ -262,6 +369,7 @@ function relay(
       child.kill('SIGTERM');
       killTimer = setTimeout(killAll, graceMs);
     };
+    hooks.setStopper(stop);
     // `timeout` leads its own process group with ssh in it: kill both, so
     // the wrapper's death cannot leave ssh running.
     const killAll = (): void => {
@@ -273,10 +381,14 @@ function relay(
       }
     };
     const onData = (chunk: Buffer): void => {
+      if (initiated !== null || recordingFailed) return;
       bytesIn += chunk.length;
       if (child.stdin?.writable === true && !child.stdin.write(chunk)) {
         stdin.pause();
-        child.stdin.once('drain', () => stdin.resume());
+        child.stdin.once('drain', () => {
+          if (!recordingFailed && initiated === null && !finished)
+            stdin.resume();
+        });
       }
     };
     const onClientGone = (): void => stop('client_disconnect');
@@ -303,6 +415,16 @@ function relay(
     child.stdin?.on('error', () => undefined);
     child.stdout?.on('data', (chunk: Buffer) => {
       bytesOut += chunk.length;
+      if (recordingFailed) return;
+      try {
+        hooks.output(chunk);
+      } catch {
+        recordingFailed = true;
+        stdin.pause();
+        stderr.write(RECORDING_UNAVAILABLE_MESSAGE);
+        stop('internal_error');
+        return;
+      }
       if (!stdout.write(chunk)) {
         // A slow terminal slows the target down instead of filling memory.
         child.stdout?.pause();

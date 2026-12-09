@@ -5,6 +5,7 @@
  * and cleanup. It does NOT prove a real second SSH connection: that needs a
  * target sshd (integration, Gate G).
  */
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import {
   chmodSync,
@@ -14,6 +15,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -44,7 +46,7 @@ const REQUEST: SessionRequest = {
 };
 
 type Scenario =
-  'echo' | 'sleep' | 'ignore-term' | 'fail255' | 'exit7' | 'greet';
+  'echo' | 'sleep' | 'ignore-term' | 'fail255' | 'exit7' | 'greet' | 'noecho';
 
 function fakeSsh(dir: string, scenario: Scenario): string {
   const log = join(dir, 'fake-ssh');
@@ -64,6 +66,7 @@ case '${scenario}' in
   fail255) echo 'Host key verification failed.' >&2; exit 255 ;;
   exit7) echo bye; exit 7 ;;
   greet) echo hello-from-target; exit 0 ;;
+  noecho) printf 'Password: '; read -r pw; echo; echo AUTH-OK; exec cat ;;
 esac
 `;
   writeFileSync(log, script);
@@ -87,6 +90,13 @@ interface FakeApi {
     json: unknown;
   };
   endStatuses: number[];
+  /** Phase 3: what the heartbeat answers, and what was delivered. */
+  terminate: boolean;
+  heartbeats: number;
+  holdHeartbeat: boolean;
+  commands: Record<string, unknown>[];
+  commandStatus: number;
+  commandRequests: number;
   close(): Promise<void>;
 }
 
@@ -113,6 +123,12 @@ async function startFakeApi(): Promise<FakeApi> {
     ends,
     checkBehavior: () => ({ status: 200, json: grantJson() }),
     endStatuses: [],
+    terminate: false,
+    heartbeats: 0,
+    holdHeartbeat: false,
+    commands: [],
+    commandStatus: 200,
+    commandRequests: 0,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
   const read = (req: IncomingMessage): Promise<Record<string, unknown>> =>
@@ -136,6 +152,21 @@ async function startFakeApi(): Promise<FakeApi> {
       if (req.url === '/api/v1/internal/grants/check') {
         checks.push({ auth, body });
         ({ status, json } = api.checkBehavior(body));
+      } else if (req.url?.endsWith('/heartbeat') === true) {
+        api.heartbeats += 1;
+        if (api.holdHeartbeat) return;
+        status = 200;
+        json = { terminate: api.terminate };
+      } else if (req.url?.endsWith('/commands') === true) {
+        api.commandRequests += 1;
+        status = api.commandStatus;
+        if (status === 200) {
+          api.commands.push(
+            ...((body['commands'] as Record<string, unknown>[] | undefined) ??
+              []),
+          );
+          json = { stored: 1 };
+        }
       } else if (req.url?.startsWith('/api/v1/internal/sessions/') === true) {
         ends.push({ auth, path: req.url, body });
         status = api.endStatuses.shift() ?? 200;
@@ -171,12 +202,15 @@ async function waitFor(condition: () => boolean, ms = 5_000): Promise<void> {
 describe('gateway session (fake API, fake ssh, real ssh-keygen)', () => {
   let work: string;
   let runtime: string;
+  let recordings: string;
   let api: FakeApi;
 
   beforeEach(async () => {
     work = mkdtempSync(join(tmpdir(), 'zt-runner-'));
     runtime = join(work, 'run');
     mkdirSync(runtime, { mode: 0o700 });
+    recordings = join(work, 'rec');
+    mkdirSync(recordings, { mode: 0o750 });
     api = await startFakeApi();
   });
   afterEach(async () => {
@@ -205,6 +239,7 @@ describe('gateway session (fake API, fake ssh, real ssh-keygen)', () => {
       ...DEFAULT_SHELL_CONFIG,
       apiPort: api.port,
       runtimeDir: runtime,
+      recordingDir: recordings,
       knownHostsFile: '/etc/gw/known_hosts',
       sshPath: fakeSsh(work, scenario),
       ...over,
@@ -224,6 +259,7 @@ describe('gateway session (fake API, fake ssh, real ssh-keygen)', () => {
         term: 'xterm',
         stopGraceMs: 300,
         endRetryMs: 10,
+        heartbeatMs: 100,
         ...extra,
       },
     };
@@ -477,6 +513,8 @@ describe('gateway session (fake API, fake ssh, real ssh-keygen)', () => {
     it('SIGHUP and a closed input are a client disconnect', async () => {
       for (const how of ['signal', 'stdin'] as const) {
         api.ends.length = 0;
+        // Same fake session id twice: a recording is never overwritten.
+        rmSync(join(recordings, `${SESSION_ID}.cast`), { force: true });
         const h = harness('sleep');
         const done = runGatewaySession(REQUEST, h.deps);
         await waitFor(() => h.stdout.text.includes('READY'));
@@ -535,6 +573,135 @@ describe('gateway session (fake API, fake ssh, real ssh-keygen)', () => {
       expect(api.checks).toHaveLength(1);
       expect(api.ends[0]?.body).toMatchObject({ reason: 'internal_error' });
       expect(runtimeEntries()).toEqual([]);
+    });
+  });
+  // ------------------------------------------------------------------
+  describe('Phase 3: recording and termination', () => {
+    const castFile = (): string => join(recordings, `${SESSION_ID}.cast`);
+
+    it('records the target output (0640) and reports its SHA-256, size and event count', async () => {
+      const h = harness('echo');
+      const done = runGatewaySession(REQUEST, h.deps);
+      await waitFor(() => h.stdout.text.includes('READY'));
+      h.stdin.write('ls -la\n');
+      await waitFor(() => h.stdout.text.includes('ls -la'));
+      h.stdin.end();
+      await done; // closing stdin = client_disconnect
+
+      const data = readFileSync(castFile());
+      expect(statSync(castFile()).mode & 0o777).toBe(0o640);
+      const lines = data.toString('utf8').trim().split('\n');
+      const header = JSON.parse(lines[0] ?? '') as Record<string, unknown>;
+      expect(header).toMatchObject({ version: 2, width: 80, height: 24 });
+      const events = lines.slice(1).map((l) => JSON.parse(l) as unknown[]);
+      expect(events.every((e) => e[1] === 'o')).toBe(true);
+      expect(events.map((e) => e[2]).join('')).toContain('READY');
+      expect(events.map((e) => e[2]).join('')).toContain('ls -la');
+
+      const report = api.ends[0]?.body as Record<string, unknown>;
+      expect(report['recording']).toEqual({
+        sha256: createHash('sha256').update(data).digest('hex'),
+        bytes: data.length,
+        events: events.length,
+        truncated: false,
+      });
+      expect(report).not.toHaveProperty('commandsDropped');
+      expect(api.commands).toEqual([]);
+    });
+
+    it('never records or sends input typed while the target does not echo it (password prompt)', async () => {
+      const h = harness('noecho');
+      const done = runGatewaySession(REQUEST, h.deps);
+      await waitFor(() => h.stdout.text.includes('Password:'));
+      h.stdin.write('s3cr3t-Passw0rd\n');
+      await waitFor(() => h.stdout.text.includes('AUTH-OK'));
+      h.stdin.write('whoami\n');
+      await waitFor(() => h.stdout.text.includes('whoami'));
+      h.stdin.end();
+      await done;
+
+      const recording = readFileSync(castFile(), 'utf8');
+      expect(recording).not.toContain('s3cr3t');
+      expect(JSON.stringify(api.commands)).not.toContain('s3cr3t');
+      expect(JSON.stringify(api.ends)).not.toContain('s3cr3t');
+      expect(api.commands).toEqual([]);
+    });
+
+    it('acknowledges a heartbeat termination after SSH closes', async () => {
+      const h = harness('sleep');
+      const done = runGatewaySession(REQUEST, h.deps);
+      await waitFor(() => h.stdout.text.includes('READY'));
+      expect(api.ends).toHaveLength(0);
+      api.terminate = true;
+      expect(await done).toBe(1);
+      expect(api.heartbeats).toBeGreaterThan(0);
+      // The end is reported only after ssh exited: the API's confirmation.
+      expect(api.ends).toHaveLength(1);
+      expect(api.ends[0]?.body).toMatchObject({
+        reason: 'termination_acknowledged',
+      });
+      expect(runtimeEntries()).toEqual([]);
+    });
+
+    it('fails closed when the session cannot be recorded: ssh never starts, the claim is ended', async () => {
+      const h = harness('echo', { recordingDir: join(work, 'missing') });
+      const code = await runGatewaySession(REQUEST, h.deps);
+      expect(code).toBe(1);
+      expect(h.stderr.text).toContain(FAILED_MESSAGE.trim());
+      expect(existsSync(join(work, 'fake-ssh.args'))).toBe(false);
+      expect(api.ends[0]?.body).toMatchObject({ reason: 'internal_error' });
+      expect(api.ends[0]?.body).not.toHaveProperty('recording');
+      expect(runtimeEntries()).toEqual([]);
+    });
+
+    it('aborts an in-flight heartbeat and reports the end promptly', async () => {
+      api.holdHeartbeat = true;
+      const h = harness('sleep', {}, { heartbeatMs: 5_000 });
+      const done = runGatewaySession(REQUEST, h.deps);
+      await waitFor(
+        () => h.stdout.text.includes('READY') && api.heartbeats === 1,
+      );
+      h.stdin.end();
+      await waitFor(() => api.ends.length === 1, 2_000);
+      await done;
+      expect(api.ends[0]?.body).toMatchObject({ reason: 'client_disconnect' });
+    });
+
+    it('closes SSH without relaying a frame that could not be recorded', async () => {
+      const h = harness('echo');
+      const done = runGatewaySession(REQUEST, h.deps);
+      await waitFor(() => h.stdout.text.includes('READY'));
+      const fs = jest.requireActual<typeof import('node:fs')>('node:fs');
+      const write = jest.spyOn(fs, 'writeSync').mockImplementationOnce(() => {
+        throw new Error('recording write failed');
+      });
+      try {
+        h.stdin.write('unrecorded-frame\n');
+        expect(await done).toBe(1);
+        expect(h.stdout.text).not.toContain('unrecorded-frame');
+        expect(readFileSync(castFile(), 'utf8')).toContain('READY');
+        expect(api.ends[0]?.body).toMatchObject({
+          reason: 'internal_error',
+          recording: { truncated: true },
+        });
+      } finally {
+        write.mockRestore();
+      }
+    });
+
+    it('keeps heartbeat and termination independent of command-shaped terminal traffic', async () => {
+      api.commandStatus = 503;
+      const h = harness('echo');
+      const done = runGatewaySession(REQUEST, h.deps);
+      await waitFor(() => h.stdout.text.includes('READY'));
+      h.stdin.write(('界'.repeat(1000) + '\n').repeat(60));
+      await waitFor(() => api.heartbeats > 0);
+      api.terminate = true;
+      expect(await done).toBe(1);
+      expect(api.commandRequests).toBe(0);
+      expect(api.ends[0]?.body).toMatchObject({
+        reason: 'termination_acknowledged',
+      });
     });
   });
 });

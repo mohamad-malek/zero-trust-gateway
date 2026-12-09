@@ -86,7 +86,7 @@ describe('migrations', () => {
     expect(result.status).toBe(0);
   });
 
-  it('created exactly the ten application tables, owned by the migration role', async () => {
+  it('created exactly the eleven application tables, owned by the migration role', async () => {
     const rows = await withClient(migratorConfig(), async (client) =>
       client.query<{ tablename: string; tableowner: string }>(
         `SELECT tablename, tableowner FROM pg_tables
@@ -99,6 +99,7 @@ describe('migrations', () => {
       'audit_log',
       'audit_outbox',
       'certificates',
+      'commands',
       'role_permissions',
       'roles',
       'servers',

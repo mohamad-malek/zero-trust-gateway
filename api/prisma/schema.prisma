@@ -61,6 +61,25 @@ enum SessionStatus {
   @@map("session_status")
 }
 
+/// Label of an observed command (review/alerting only, not a control).
+enum CommandCategory {
+  SAFE
+  SENSITIVE
+  DANGEROUS
+  UNCLASSIFIED
+
+  @@map("command_category")
+}
+
+/// PTY_INPUT = observed terminal input (not proof of execution);
+/// AUDITD = executed command reported by the target (not implemented yet).
+enum CommandSource {
+  PTY_INPUT
+  AUDITD
+
+  @@map("command_source")
+}
+
 /// Application account linked to one FreeIPA identity (ldap_id).
 /// FreeIPA is the identity source of truth; no passwords are stored here.
 model User {
@@ -99,6 +118,7 @@ model User {
   decidedAccessRequests AccessRequest[] @relation("RequestDecider")
   auditEvents           AuditLog[]
   outboxEvents          AuditOutbox[]
+  terminatedSessions    Session[]       @relation("SessionTerminator")
 
   @@index([username])
   @@index([mfaActivationIssuedBy])
@@ -243,13 +263,48 @@ model Session {
   bytesIn         BigInt        @default(0) @map("bytes_in")
   bytesOut        BigInt        @default(0) @map("bytes_out")
 
+  /// Phase 3: liveness, termination request, recording metadata.
+  lastHeartbeatAt      DateTime? @map("last_heartbeat_at") @db.Timestamptz(6)
+  terminateRequestedAt DateTime? @map("terminate_requested_at") @db.Timestamptz(6)
+  terminateRequestedBy String?   @map("terminate_requested_by") @db.Uuid
+  terminateReason      String?   @map("terminate_reason")
+  recordingBytes       BigInt?   @map("recording_bytes")
+  recordingTruncated   Boolean   @default(false) @map("recording_truncated")
+  commandsDropped      Int       @default(0) @map("commands_dropped")
+
   request     AccessRequest @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   certificate Certificate   @relation(fields: [certificateId, requestId], references: [id, requestId], onDelete: Restrict, onUpdate: Restrict)
+  terminator  User?         @relation("SessionTerminator", fields: [terminateRequestedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  commands    Command[]
 
   @@index([requestId])
   @@index([certificateId, requestId])
   @@index([status])
+  @@index([terminateRequestedBy])
   @@map("sessions")
+}
+
+/// Reserved for a trusted command audit source. The runtime role has no
+/// privileges on this table. See migration 20261209120000.
+model Command {
+  id        String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId String          @map("session_id") @db.Uuid
+  /// Sequence number assigned by the gateway shell (idempotent delivery).
+  seq       Int
+  ts        DateTime        @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  offsetMs  Int?            @map("offset_ms")
+  command   String
+  category  CommandCategory
+  riskScore Int?            @map("risk_score") @db.SmallInt
+  source    CommandSource
+  /// Editing keys were used: the text may differ from what ran.
+  edited    Boolean         @default(false)
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([sessionId, source, seq])
+  @@index([sessionId, ts])
+  @@map("commands")
 }
 
 /// Append-only, hash-chained audit trail. A BEFORE INSERT trigger assigns

@@ -361,6 +361,20 @@ configuration was performed manually.
 
 **Status:** Implemented on branch `feature/ssh-auth-provenance` with local unit and compiled-code tests. An owner-run spike on the Gateway showed that PAM, the forced command and `sudo` share the audit session ID (with and without a terminal), that the authenticated certificate matches, and that the hook runs twice per session with identical data. **Not deployed; the implemented hook and check are not verified on the real stack.**
 
+## ADR-020: Session recording, termination and reconciliation (Phase 3)
+
+**Recording.** The gateway shell records target output as asciicast v2. The file is created with `O_CREAT|O_EXCL|O_NOFOLLOW` and mode 0640 in a `2750 gwshell:gwapi` directory. The shell requires a written and synced header before starting SSH. A write failure stops the relay and rolls back a partial frame so the complete prefix can be verified. The configured 32 MiB cap marks a recording truncated. The shell reports the size and SHA-256 of the complete frames and the API includes the digest in the audited end event. Playback derives the path from the configured directory and session UUID, checks the content against the stored digest, and requires verified recording metadata. Raw input stays out of the recording. Output displayed by a target can still contain secrets.
+
+**Command auditing.** The dashboard reports `unavailable`. The shell forwards terminal input to SSH without collecting command lines. The API refuses command submissions and the runtime database role has no access to the reserved table.
+
+**Termination.** The request transaction locks the session, then verifies and locks the operator account, senior membership and role through commit. The API revokes the first-hop certificate through the existing KRL path. An independent heartbeat gives the shell the termination request. The shell acknowledges it after SSH closes, and the API returns a successful receipt only for that acknowledgment and a published revocation. An outstanding heartbeat is cancelled at shutdown before the bounded end report.
+
+**Reconciliation.** A live row that passes its deadline by 120 seconds is recorded as `ENDED` with reason `reconciled_after_deadline`. Missing heartbeat information is shown as `heartbeatStale`.
+
+**Migration.** The additive migration preserves legacy recording metadata. Playback becomes available only for records with a verified size. The migration transaction applies privileges and its DDL together.
+
+**Status.** The Phase 3 worktree passed local unit, process and HTTP tests. The guarded PostgreSQL 16.16 session suite passed 51 tests across 3 suites on 9 December 2026, including migration over a populated Phase 2 schema. Dashboard client integration and real SSH verification remain pending.
+
 ## Open design decisions for Phase 2
 
 The existing architecture is unchanged. Certificate signing custody and revocation are decided in ADR-017. Review the original schema and requirements before deciding Prisma migration ownership, gateway session enforcement, and the final CLI technology (the reference specifies Go + Cobra as primary, with Node + Commander as an allowed alternative). These are pending design decisions, not implemented features. LDAP transport, identity mapping, MFA enrollment and secret storage are decided in ADR-015 (pending review).

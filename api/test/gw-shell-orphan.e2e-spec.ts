@@ -57,6 +57,7 @@ describe('session stage killed with SIGKILL (compiled code, fake API, fake ssh)'
     sshPid = null;
     work = mkdtempSync(join(tmpdir(), 'zt-orphan-'));
     mkdirSync(join(work, 'run'), { mode: 0o700 });
+    mkdirSync(join(work, 'rec'), { mode: 0o750 });
     server = createServer((req, res) => {
       req.resume();
       req.on('end', () => {
@@ -107,7 +108,7 @@ const { DEFAULT_SHELL_CONFIG } = require(${JSON.stringify(join(DIST, 'gw-shell',
 runGatewaySession(
   { target: 'web01', username: 'alice', certificate: ${JSON.stringify(CERT)} },
   {
-    config: { ...DEFAULT_SHELL_CONFIG, apiPort: ${port}, runtimeDir: ${JSON.stringify(join(work, 'run'))}, sshPath: ${JSON.stringify(ssh)} },
+    config: { ...DEFAULT_SHELL_CONFIG, apiPort: ${port}, runtimeDir: ${JSON.stringify(join(work, 'run'))}, recordingDir: ${JSON.stringify(join(work, 'rec'))}, sshPath: ${JSON.stringify(ssh)} },
     token: 'S'.repeat(48),
     stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, signals: process,
     backstopSeconds: 1, stopGraceMs: 1000,

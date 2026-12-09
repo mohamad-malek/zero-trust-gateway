@@ -183,6 +183,7 @@ describe('compiled files needed on the Gateway', () => {
       'gw-shell/ephemeral-key.js',
       'gw-shell/front.js',
       'gw-shell/record-main.js',
+      'gw-shell/recorder.js',
       'gw-shell/session-main.js',
       'gw-shell/session-record.js',
       'gw-shell/session-runner.js',
