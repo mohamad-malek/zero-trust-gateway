@@ -204,6 +204,27 @@ Run the check again after package upgrades that touch PAM.
   before `activate` runs no hook; one opened while active still runs it safely
   at logout after a rollback.
 
+### Result of this list on the real stack (lab acceptance, 2026-12-09)
+
+Details, run ids and the recorded limitations are in
+[the project checkpoint](../docs/PROJECT-CHECKPOINT.md) (section
+"Gate G final result").
+
+- Verified live: certificate login with the forced command; provenance records
+  (refused without a record, with another certificate, with a forged
+  `SSH_USER_AUTH`, stale or conflicting records); scp, sftp, forwarding and
+  arbitrary commands refused; revoked certificates refused by `sshd`; the second
+  hop (host-key mismatch refused, `source-address` enforced by the target,
+  `hop2:<user>` mapping, one session per certificate, wrong target refused);
+  disconnect handling (the whole chain ended at once on a client disconnect, and
+  the `ssh` to the target ended within the deadline after the front stage or
+  the session stage was killed with `SIGKILL`).
+- Verified only in part: the orphan tests did not run a long command on the
+  target (`sleep`) because the test script ended each session before it could be
+  typed; the Gateway-side process chain and its bounds were proven.
+- Not exercised live: the KRL recovery case with an unknown `COMMIT` (covered by
+  the database tests only).
+
 ## Known limitations
 
 - No terminal resize on the second hop (needs a pty library: new dependency,

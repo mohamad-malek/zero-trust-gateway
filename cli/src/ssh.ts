@@ -97,6 +97,16 @@ export function sshArgs(
   gatewayHost: string, gatewayPort: number, knownHosts: string, key: string,
   certificate: string, principal: string, target: string,
 ): string[] {
+  // The verified certificate must sit next to the key as "<key>-cert.pub".
+  // OpenSSH then loads it as the certificate OF the key file "-i <key>", so it
+  // signs with that private key. An explicit CertificateFile is NOT used: with
+  // PubkeyAcceptedAlgorithms limited to certificates, the plain key is filtered
+  // out, the separately listed certificate has no private key paired with it,
+  // and ssh tries to read the certificate as a private key ("Load key ...
+  // -cert.pub: error in libcrypto"), so authentication fails.
+  if (certificate !== key + '-cert.pub') {
+    throw new CliError('Internal error: certificate path is not paired with the key.');
+  }
   return [
     '-F', '/dev/null', '-tt',
     '-o', 'BatchMode=yes',
@@ -113,7 +123,6 @@ export function sshArgs(
     '-o', 'ForwardX11=no',
     '-o', 'EnableEscapeCommandline=no',
     '-o', 'ConnectTimeout=10',
-    '-o', `CertificateFile=${certificate}`,
     '-i', key,
     '-l', principal,
     '-p', String(gatewayPort),
