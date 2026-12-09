@@ -8,6 +8,7 @@ const TOKEN = 'T'.repeat(40);
 const config: SessionConfig = {
   tokenDigest: createHash('sha256').update(TOKEN).digest(),
   sourceAddress: '10.10.10.20',
+  recordingDir: '/var/lib/gw/recordings',
 };
 
 function context(

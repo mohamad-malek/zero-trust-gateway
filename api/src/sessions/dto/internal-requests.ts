@@ -14,6 +14,12 @@
  *     reason       one of SESSION_END_REASONS
  *     bytesIn      bytes relayed from the user to the target
  *     bytesOut     bytes relayed from the target to the user
+ *     recording    optional { sha256, bytes, events, truncated } (Phase 3)
+ *     commandsDropped  accepted for old shells and ignored
+ *   (The three-key Phase 2 body stays valid.)
+ *
+ *   POST /internal/sessions/:id/heartbeat    {}
+ *
  */
 import { BadRequestException } from '@nestjs/common';
 import {
@@ -35,6 +41,7 @@ export const SESSION_END_REASONS = [
   'client_disconnect',
   'deadline',
   'terminated',
+  'termination_acknowledged',
   'target_connect_failed',
   'internal_error',
 ] as const;
@@ -47,10 +54,18 @@ export interface GrantCheckInput {
   readonly publicKey: SshPublicKey;
 }
 
+export interface RecordingReport {
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly events: number;
+  readonly truncated: boolean;
+}
+
 export interface SessionEndInput {
   readonly reason: SessionEndReason;
   readonly bytesIn: number;
   readonly bytesOut: number;
+  readonly recording: RecordingReport | null;
 }
 
 function invalid(): BadRequestException {
@@ -111,8 +126,20 @@ export function parseGrantCheck(body: unknown): GrantCheckInput {
   }
 }
 
+const END_KEYS = ['reason', 'bytesIn', 'bytesOut'];
+const END_OPTIONAL = ['recording', 'commandsDropped'];
+
 export function parseSessionEnd(body: unknown): SessionEndInput {
-  const o = exactObject(body, ['reason', 'bytesIn', 'bytesOut']);
+  if (
+    typeof body !== 'object' ||
+    body === null ||
+    Array.isArray(body) ||
+    Object.getPrototypeOf(body) !== Object.prototype
+  ) {
+    throw invalid();
+  }
+  const present = Object.keys(body).filter((key) => END_OPTIONAL.includes(key));
+  const o = exactObject(body, [...END_KEYS, ...present]);
   const { reason, bytesIn, bytesOut } = o;
   if (
     typeof reason !== 'string' ||
@@ -122,7 +149,36 @@ export function parseSessionEnd(body: unknown): SessionEndInput {
   ) {
     throw invalid();
   }
-  return { reason: reason as SessionEndReason, bytesIn, bytesOut };
+  const dropped = o['commandsDropped'] ?? 0;
+  if (!isByteCount(dropped) || dropped > 1_000_000) {
+    throw invalid();
+  }
+  return {
+    reason: reason as SessionEndReason,
+    bytesIn,
+    bytesOut,
+    recording:
+      o['recording'] === undefined ? null : parseRecording(o['recording']),
+  };
+}
+
+function parseRecording(value: unknown): RecordingReport {
+  const o = exactObject(value, ['sha256', 'bytes', 'events', 'truncated']);
+  const { sha256, bytes, events, truncated } = o;
+  if (
+    typeof sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(sha256) ||
+    !isByteCount(bytes) ||
+    !isByteCount(events) ||
+    typeof truncated !== 'boolean'
+  ) {
+    throw invalid();
+  }
+  return { sha256, bytes, events, truncated };
+}
+
+export function parseHeartbeat(body: unknown): void {
+  exactObject(body, []);
 }
 
 function isByteCount(value: unknown): value is number {

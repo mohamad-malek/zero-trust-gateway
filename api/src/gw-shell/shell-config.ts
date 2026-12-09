@@ -36,6 +36,12 @@ export interface ShellConfig {
   readonly sshKeygenPath: string;
   /** coreutils timeout: the deadline backstop that outlives this process. */
   readonly timeoutPath: string;
+  /**
+   * Session recordings (<dir>/<session id>.cast). Must exist, owned by the
+   * shell's service account, group = the API's group, mode 2750. A session
+   * that cannot be recorded is not started (fail closed).
+   */
+  readonly recordingDir: string;
 }
 
 export const DEFAULT_SHELL_CONFIG: ShellConfig = Object.freeze({
@@ -46,6 +52,7 @@ export const DEFAULT_SHELL_CONFIG: ShellConfig = Object.freeze({
   sshPath: '/usr/bin/ssh',
   sshKeygenPath: '/usr/bin/ssh-keygen',
   timeoutPath: '/usr/bin/timeout',
+  recordingDir: '/var/lib/gw/recordings',
 });
 
 export class ShellConfigError extends Error {
@@ -68,7 +75,13 @@ export function isCleanPath(value: unknown): value is string {
   );
 }
 
-const KEYS = ['apiPort', 'tokenFile', 'knownHostsFile', 'runtimeDir'];
+const KEYS = [
+  'apiPort',
+  'tokenFile',
+  'knownHostsFile',
+  'runtimeDir',
+  'recordingDir',
+];
 
 /** Validated settings from parsed JSON (defaults fill missing keys). */
 export function parseShellConfig(value: unknown): ShellConfig {
@@ -86,6 +99,7 @@ export function parseShellConfig(value: unknown): ShellConfig {
     tokenFile: o['tokenFile'] ?? DEFAULT_SHELL_CONFIG.tokenFile,
     knownHostsFile: o['knownHostsFile'] ?? DEFAULT_SHELL_CONFIG.knownHostsFile,
     runtimeDir: o['runtimeDir'] ?? DEFAULT_SHELL_CONFIG.runtimeDir,
+    recordingDir: o['recordingDir'] ?? DEFAULT_SHELL_CONFIG.recordingDir,
   };
   if (
     typeof apiPort !== 'number' ||
@@ -94,7 +108,8 @@ export function parseShellConfig(value: unknown): ShellConfig {
     apiPort > 65_535 ||
     !isCleanPath(paths.tokenFile) ||
     !isCleanPath(paths.knownHostsFile) ||
-    !isCleanPath(paths.runtimeDir)
+    !isCleanPath(paths.runtimeDir) ||
+    !isCleanPath(paths.recordingDir)
   ) {
     throw new ShellConfigError();
   }
@@ -104,6 +119,7 @@ export function parseShellConfig(value: unknown): ShellConfig {
     tokenFile: paths.tokenFile,
     knownHostsFile: paths.knownHostsFile,
     runtimeDir: paths.runtimeDir,
+    recordingDir: paths.recordingDir,
   });
 }
 

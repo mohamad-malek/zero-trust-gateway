@@ -39,7 +39,13 @@
  * END (POST /internal/sessions/:id/end) updates one LIVE session to ENDED
  * (or KILLED for "terminated") and appends session.ended, in one
  * transaction. A session that is not LIVE (or unknown) is "not_found".
+ * Phase 3: the end also stores the recording path (computed HERE from the
+ * configured directory and the session id, never taken from the request),
+ * its SHA-256 and size, and the digest is part of the audited details, so
+ * the hash chain vouches for it.
  *
+ * HEARTBEAT records liveness of a LIVE session and answers whether a
+ * termination was requested.
  * Only parameterised queries are used (Prisma tagged templates).
  */
 import { Inject, Injectable, Logger } from '@nestjs/common';
@@ -63,7 +69,10 @@ import {
   isUnicastIpv4,
   type SessionConfig,
 } from './session-config';
-import type { SessionEndReason } from './dto/internal-requests';
+import type {
+  RecordingReport,
+  SessionEndReason,
+} from './dto/internal-requests';
 import {
   secondHopPrincipal,
   secondHopProfile,
@@ -197,6 +206,27 @@ export class SessionsRepository {
     @Inject(SESSION_CONFIG) private readonly config: SessionConfig | null,
   ) {}
 
+  private get recordingDir(): string | null {
+    return this.config?.recordingDir ?? null;
+  }
+
+  /**
+   * Liveness of one LIVE session. Returns null if the session is not LIVE
+   * (the shell then has nothing to keep alive), else whether termination
+   * was requested.
+   */
+  async heartbeat(
+    sessionId: string,
+  ): Promise<{ readonly terminate: boolean } | null> {
+    const rows = await this.prisma.$queryRaw<{ terminate: boolean }[]>`
+      UPDATE gateway.sessions
+         SET last_heartbeat_at = clock_timestamp()
+       WHERE id = ${sessionId}::uuid AND status = 'LIVE'
+      RETURNING terminate_requested_at IS NOT NULL AS terminate`;
+    const row = rows[0];
+    return row === undefined ? null : { terminate: row.terminate === true };
+  }
+
   /** Verifies, claims and signs, or denies. See the header. */
   async claim(input: ClaimInput): Promise<ClaimResult> {
     const release = this.admission.acquire();
@@ -213,14 +243,21 @@ export class SessionsRepository {
     readonly reason: SessionEndReason;
     readonly bytesIn: number;
     readonly bytesOut: number;
+    readonly recording?: RecordingReport | null;
   }): Promise<EndResult> {
+    const recording = input.recording ?? null;
+    const recordingPath =
+      recording === null || this.recordingDir === null
+        ? null
+        : `${this.recordingDir}/${input.sessionId}.cast`;
     const release = this.admission.acquire();
     try {
       return await this.prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${AUTH_LOCK_TIMEOUT_MS}ms`}, true)`;
         // A fixed literal (never client text); it coerces to the enum.
+        const acknowledged = input.reason === 'termination_acknowledged';
         const status =
-          input.reason === 'terminated'
+          input.reason === 'terminated' || acknowledged
             ? Prisma.sql`'KILLED'`
             : Prisma.sql`'ENDED'`;
         const rows = await tx.$queryRaw<
@@ -236,9 +273,16 @@ export class SessionsRepository {
                  ended_at = transaction_timestamp(),
                  end_reason = ${input.reason},
                  bytes_in = ${String(input.bytesIn)}::bigint,
-                 bytes_out = ${String(input.bytesOut)}::bigint
+                 bytes_out = ${String(input.bytesOut)}::bigint,
+                 recording_path = COALESCE(${recordingPath}, s.recording_path),
+                 recording_sha256 = COALESCE(${recordingPath === null ? null : (recording?.sha256 ?? null)}, s.recording_sha256),
+                 recording_bytes = COALESCE(${recordingPath === null || recording === null ? null : String(recording.bytes)}::bigint, s.recording_bytes),
+                 recording_truncated = CASE WHEN ${recordingPath}::text IS NULL
+                                            THEN s.recording_truncated
+                                            ELSE ${recording?.truncated ?? false} END
             FROM gateway.access_requests ar
            WHERE s.id = ${input.sessionId}::uuid AND s.status = 'LIVE'
+             AND (NOT ${acknowledged} OR s.terminate_requested_at IS NOT NULL)
              AND ar.id = s.request_id
           RETURNING ar.user_id::text AS user_id, s.request_id::text AS request_id,
                     s.certificate_id::text AS certificate_id, s.status::text AS status`;
@@ -259,6 +303,12 @@ export class SessionsRepository {
             reason: input.reason,
             bytesIn: input.bytesIn,
             bytesOut: input.bytesOut,
+            recordingSha256:
+              recordingPath === null ? null : (recording?.sha256 ?? null),
+            recordingBytes:
+              recordingPath === null ? null : (recording?.bytes ?? null),
+            recordingTruncated:
+              recordingPath !== null && recording?.truncated === true,
           },
         );
         return 'ended' as const;

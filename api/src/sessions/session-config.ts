@@ -12,7 +12,13 @@
  *                              certificate (source-address) so a stolen
  *                              certificate is useless anywhere else.
  *
- * Both settings are all-or-none. With neither, /internal/* is DISABLED and
+ *   GW_RECORDING_DIR           Optional. Directory of the session recordings
+ *                              (default /var/lib/gw/recordings). Must be the
+ *                              same directory as the gateway shell's
+ *                              recordingDir. Plain absolute path, letters,
+ *                              digits, ".", "_" and "-" only.
+ *
+ * The first two settings are all-or-none. With neither, /internal/* is DISABLED and
  * fails closed (503). A partial or invalid set stops startup. Messages never
  * contain the supplied values.
  */
@@ -22,12 +28,26 @@ export interface SessionConfig {
   /** SHA-256 digest of the internal service token. */
   readonly tokenDigest: Buffer;
   readonly sourceAddress: string;
+  readonly recordingDir: string;
+}
+
+export const DEFAULT_RECORDING_DIR = '/var/lib/gw/recordings';
+const RECORDING_DIR = /^(\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}){1,16}$/;
+
+/** A plain absolute directory path, no "." or ".." components. */
+export function isRecordingDir(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    RECORDING_DIR.test(value) &&
+    !value.split('/').some((part) => part === '.' || part === '..')
+  );
 }
 
 export type SessionSetting =
   | 'GW_SESSION_SETTINGS'
   | 'GW_INTERNAL_TOKEN_SHA256'
-  | 'GW_SESSION_SOURCE_ADDRESS';
+  | 'GW_SESSION_SOURCE_ADDRESS'
+  | 'GW_RECORDING_DIR';
 
 export const SESSION_CONFIG_ERROR_MESSAGES: Readonly<
   Record<SessionSetting, string>
@@ -38,6 +58,7 @@ export const SESSION_CONFIG_ERROR_MESSAGES: Readonly<
     'GW_INTERNAL_TOKEN_SHA256 must be a SHA-256 digest of 64 hexadecimal characters',
   GW_SESSION_SOURCE_ADDRESS:
     'GW_SESSION_SOURCE_ADDRESS must be one unicast IPv4 address',
+  GW_RECORDING_DIR: 'GW_RECORDING_DIR must be a plain absolute directory path',
 });
 
 export class SessionConfigError extends Error {
@@ -85,8 +106,15 @@ export function loadSessionConfig(env: EnvSource): SessionConfig | null {
   if (!isUnicastIpv4(address)) {
     throw new SessionConfigError('GW_SESSION_SOURCE_ADDRESS');
   }
+  const dir = env['GW_RECORDING_DIR'];
+  const recordingDir =
+    dir === undefined || dir === '' ? DEFAULT_RECORDING_DIR : dir;
+  if (!isRecordingDir(recordingDir)) {
+    throw new SessionConfigError('GW_RECORDING_DIR');
+  }
   return Object.freeze({
     tokenDigest: Buffer.from(token, 'hex'),
     sourceAddress: address,
+    recordingDir,
   });
 }

@@ -151,4 +151,14 @@ export class SessionsService {
       throw notFound();
     }
   }
+
+  /** 404 unless the session is LIVE. */
+  async heartbeat(sessionId: string): Promise<{ terminate: boolean }> {
+    const id = parseSessionId(sessionId);
+    const result = await this.repository.heartbeat(id);
+    if (result === null) {
+      throw notFound();
+    }
+    return { terminate: result.terminate };
+  }
 }

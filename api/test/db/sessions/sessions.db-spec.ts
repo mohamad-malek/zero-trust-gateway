@@ -90,16 +90,19 @@ describe('gateway sessions (real database, real OpenSSH, fake second hop)', () =
   let other: TestCa;
   let config: CertificateConfig;
   let port = 0;
+  let recordings: string;
   const servers = new Map<string, { id: string; ip: string }>();
 
   beforeAll(async () => {
     ca = await startTestCa();
     other = await startTestCa();
+    recordings = mkdtempSync(join(tmpdir(), 'zt-db-recordings-'));
     Object.assign(process.env, ca.env, {
       GW_INTERNAL_TOKEN_SHA256: createHash('sha256')
         .update(SERVICE_TOKEN)
         .digest('hex'),
       GW_SESSION_SOURCE_ADDRESS: SOURCE_ADDRESS,
+      GW_RECORDING_DIR: recordings,
     });
     const loaded = loadCertificateConfig(ca.env);
     if (loaded === null) throw new Error('config expected');
@@ -123,6 +126,8 @@ describe('gateway sessions (real database, real OpenSSH, fake second hop)', () =
     await prisma.$disconnect();
     await ca.close();
     await other.close();
+    rmSync(recordings, { recursive: true, force: true });
+    delete process.env['GW_RECORDING_DIR'];
   });
 
   afterEach(() => jest.restoreAllMocks());
@@ -1173,6 +1178,7 @@ exec cat
             ...DEFAULT_SHELL_CONFIG,
             apiPort: port,
             runtimeDir: runtime,
+            recordingDir: recordings,
             sshPath,
             knownHostsFile: '/etc/gw/known_hosts',
           },
@@ -1248,6 +1254,82 @@ exec cat
       expect(code).toBe(1);
       expect(again.stderr.text).toBe('Access denied.\r\n');
       expect(await sessionsOf(c.certificateId)).toHaveLength(1);
+    });
+
+    it('ends the database claim without starting SSH when recording cannot open', async () => {
+      const c = await issue();
+      const h = deps(fakeSsh());
+      const code = await runGatewaySession(
+        { target: 'web01', username: c.user.uid, certificate: c.line },
+        {
+          ...h.deps,
+          config: { ...h.deps.config, recordingDir: join(work, 'missing') },
+        },
+      );
+      expect(code).toBe(1);
+      expect(readdirSync(work)).not.toContain('args');
+      expect((await sessionsOf(c.certificateId))[0]).toMatchObject({
+        status: 'ENDED',
+        end_reason: 'internal_error',
+      });
+    });
+
+    it('stores a playable prefix and ends SSH after a recording write failure', async () => {
+      const c = await issue();
+      const h = deps(fakeSsh());
+      const done = runGatewaySession(
+        { target: 'web01', username: c.user.uid, certificate: c.line },
+        h.deps,
+      );
+      try {
+        const until = Date.now() + 5_000;
+        while (!h.stdout.text.includes('READY') && Date.now() < until) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        expect(h.stdout.text).toContain('READY');
+        const fs = jest.requireActual<typeof import('node:fs')>('node:fs');
+        const write = fs.writeSync;
+        jest
+          .spyOn(fs, 'writeSync')
+          .mockImplementationOnce((fd) =>
+            write(fd, Buffer.from('partial frame')),
+          )
+          .mockImplementationOnce(() => {
+            throw new Error('recording write failed');
+          });
+        h.stdin.write('unrecorded frame\n');
+        expect(await done).toBe(1);
+        expect(h.stdout.text).not.toContain('unrecorded frame');
+        const [row] = await sessionsOf(c.certificateId);
+        expect(row).toMatchObject({
+          status: 'ENDED',
+          end_reason: 'internal_error',
+        });
+        const auditor = await provision(prisma, directory, {
+          roles: ['auditor'],
+        });
+        const response = await t.http
+          .get('/api/v1/sessions/' + row?.id + '/recording')
+          .set(
+            'Authorization',
+            'Bearer ' + (await accessToken(t, auditor, clock)),
+          );
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({
+          integrity: 'verified',
+          truncatedAtSource: true,
+        });
+        const { frames } = response.body as {
+          frames: { t: number; data: string }[];
+        };
+        expect(frames).toHaveLength(1);
+        expect(frames[0]?.data).toBe('READY\n');
+        expect(Number.isFinite(frames[0]?.t)).toBe(true);
+      } finally {
+        jest.restoreAllMocks();
+        h.stdin.end();
+        await done;
+      }
     });
 
     it('the wrong target, the wrong user and a wrong service credential never reach ssh', async () => {
